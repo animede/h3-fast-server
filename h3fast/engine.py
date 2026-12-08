@@ -43,6 +43,10 @@ class FastEngine:
         t0 = time.time(); p = self.p
         pipe = ModularPipeline.from_pretrained(C.MODEL_ID)
         pipe.register_to_config(reference_image_short_edge=p.ref_short_edge)
+        pipe.load_components(names=["scheduler", "audio_scheduler"])  # 映像 shift 12 / 音声 3(768p の ref2v LoRA は shift 変更なし)
+        # 短いクリップ(2.3s)を通すため、パイプラインの最小尺を下げる(移植元の _MMP.min_duration と同じ)
+        from diffusers.modular_pipelines.minimax_h3.modular_pipeline import MiniMaxH3ModularPipeline as _MMP
+        _MMP.min_duration = property(lambda self, _v=p.min_seconds: _v)
         # VAE(参照・端点・音声の符号化用。デコードは Sol)。video VAE は fp16 + autocast encode(移植元 H3_VIDEO_VAE_FP16)
         pipe.load_components(names=["vae", "audio_vae"], dtype=torch.float32)
         pipe.vae = pipe.vae.to(torch.float16)
@@ -82,6 +86,7 @@ class FastEngine:
         pins._install_last_pin_hook()
         self.pipe = pipe; self.loaded = True
         logger.info("engine ready in %.1fs. %s", time.time() - t0, _gpu())
+        torch.cuda.reset_peak_memory_stats(DEVICE)  # 以後の peak_vram_gb は生成のもの(読み込み時の一時ピークを含めない)
         return _gpu()
 
     # ------------------------------------------------------------------ 生成

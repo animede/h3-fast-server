@@ -12,7 +12,14 @@ from PIL import Image  # noqa: E402
 
 from h3fast import config as C  # noqa: E402
 from h3fast.engine import FastEngine  # noqa: E402
-from h3fast.workflow import PROMPT  # noqa: E402
+
+PROMPT = ("The person in the reference image speaks naturally to the camera, front-facing or three-quarter view. "
+          "The lips, teeth, and jaw move in sync with the supplied speech audio and rest closed in silence. "
+          "Preserve the exact identity and appearance of the reference. Keep the head and body nearly still. "
+          "Allow only tiny natural blinking and breathing. No hand gestures, nodding, swaying, broad poses, or "
+          "exaggerated facial expressions. Stable camera. Keep the exact background, lighting and clothing of the reference "
+          "image. Medium shot framed exactly like the reference image: head, shoulders and chest visible, same camera "
+          "distance as the reference, the camera does not zoom in or push in.")
 
 ref, aud, end = (Path(a) for a in sys.argv[1:4])
 out_dir = Path(sys.argv[4]) if len(sys.argv) > 4 else Path("/tmp/claude-1000/h3fast-smoke")
