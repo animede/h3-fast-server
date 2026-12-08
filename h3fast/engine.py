@@ -163,14 +163,59 @@ class FastEngine:
             prior = [float(x) for x in os.environ.get("H3FAST_PRIOR_SIGMAS", "").split(",") if x.strip()]
             if prior:
                 pins._apply_static_prior(pipe, state, prior + [0.0])
+            leak = float(os.environ.get("H3FAST_PRIOR_LEAK", "0") or 0)
+            if leak:
+                pins._apply_signal_leak(pipe, state, leak, int(os.environ.get("H3FAST_PRIOR_LEAK_LP", "0") or 0))
             pins._apply_last_pin(pipe, state)
             timings["prepare_s"] = round(time.time() - t1, 3)
             # デノイズ
             t2 = time.time(); step_times: list[float] = []
             denoise = MiniMaxH3Ref2VADenoiseStep(); orig_loop = denoise.loop_step
 
+            # 構図の逸脱(全身の参照が顔アップに寄る)は 1 回目の評価で決まる。x0 の推定と端点の静止潜在の cos 類似度が
+            # しきい値を下回ったら、生成行のノイズを引き直して 1 回目だけやり直す(最大 retries 回、全部だめなら最良の回)。
+            probe = os.environ.get("H3FAST_DRIFT_PROBE") == "1"
+            retries = int(os.environ.get("H3FAST_DRIFT_RETRY", "0"))
+            min_cos = float(os.environ.get("H3FAST_DRIFT_MIN_COS", "0.6"))
+
+            def first_step_score(before, bstate) -> float | None:
+                cos = pins._first_step_drift(pipe, state, before, bstate.latents[bstate.num_condition_video_rows:])
+                if not cos:
+                    return None
+                body = cos[:-2]   # 末尾 2 フレームは末尾固定で上書き済み
+                return sum(body) / len(body)
+
             def timed(components, bstate, i, t):
-                ts = time.time(); r = orig_loop(components, bstate, i=i, t=t); step_times.append(time.time() - ts); return r
+                ts = time.time()
+                if i != 0 or not (probe or retries):
+                    r = orig_loop(components, bstate, i=i, t=t); step_times.append(time.time() - ts); return r
+                ncond = bstate.num_condition_video_rows
+                before, abefore = bstate.latents[ncond:].clone(), bstate.audio_latents.clone()
+                steps0 = (components.scheduler._step_index, components.audio_scheduler._step_index)
+                tail = getattr(pins._FRAME0_TL, "last_rows", None)
+                n_free = before.shape[0] - (tail.shape[0] if tail is not None else 0)   # 末尾固定の行は引き直さない
+                best = None
+                for attempt in range(retries + 1):
+                    if attempt:
+                        x = before.clone()
+                        x[:n_free] = torch.randn(x[:n_free].shape, generator=torch.Generator().manual_seed(seed + 7919 * attempt)
+                                                 ).to(x.device, x.dtype)
+                        bstate.latents[ncond:] = x; bstate.audio_latents.copy_(abefore)
+                        components.scheduler._step_index, components.audio_scheduler._step_index = steps0
+                    r = orig_loop(components, bstate, i=i, t=t)
+                    score = first_step_score(before if not attempt else x, bstate)
+                    logger.info("drift probe: attempt %d x0 vs endpoint cos mean %s", attempt, None if score is None else round(score, 3))
+                    if score is None or score >= min_cos:
+                        best = None
+                        break
+                    if best is None or score > best[0]:
+                        best = (score, bstate.latents.clone(), bstate.audio_latents.clone())
+                if best is not None and attempt == retries:   # 全部しきい値未満 → 最良の回に戻す
+                    bstate.latents.copy_(best[1]); bstate.audio_latents.copy_(best[2])
+                    logger.warning("drift probe: all %d attempts below %.2f, kept best %.3f", retries + 1, min_cos, best[0])
+                timings["drift_attempts"] = attempt + 1
+                step_times.append(time.time() - ts)
+                return r
 
             denoise.loop_step = timed
             _, state = denoise(pipe, state)

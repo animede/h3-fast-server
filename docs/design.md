@@ -101,7 +101,7 @@ scripts/        setup(依存と重みの取得、量子化キャッシュの作�
 2. 視覚塔 7.5s の原因(上記)。
 3. ホスト RAM: エンジンは pinned で ~36GiB(TE 13 + transformer_ref マスター 13 + VAE 4.85 + Sol 参照 fp32)。他アプリと同居すると
    125GB の箱でも OOM killer に落ちた(2026-12-08 12:58)。配布条件は「32GB GPU + RAM 64GB 以上、単独」。
-4. ディスク: `/` が 1.7T / 1.8T(残り 15GB)。`~/.cache/huggingface` 420GB、`minimax-h3/models` 146GB。整理はユーザー判断。
+4. ~~ディスク~~ → 2026-12-08 に整理して空き 14GB → 110GB。消したのは flux2-klein-ref2i 系の models、embeddinggemma-2 の jawiki 索引(HF の LTX-2.5-Diffusers は ltx2_5 の既定 decoder が使うので一度消して取り直した)。同一内容のモデル 7 件(Sol-H3-VAE ↔ Open-H3-Regenerate-2K など)はハードリンクにまとめた。残りの候補(30 日以上未読): ComfyUI/models 121G、HF Qwen-Image 系 93G・3D 系 75G、local-image-studio 41G。
 5. その先: fl2va / t2va を同じ常駐で(base compile フックの修正、t2va は 4 step)→ ワークフロー → API(同期 / ジョブ / SSE)→ MCP
    → 導入スクリプト(キャッシュは初回に作る)→ README 日英 → GitHub `animede/h3-fast-engine`(公開/非公開はユーザー確認)。
 
@@ -115,3 +115,39 @@ systemd-run --user --unit h3fast-demo-$(date +%s) -p OOMPolicy=continue --setenv
   $HOME/h3-fast-engine/run_demo.sh
 ```
 `--scope` ではなく service にする(scope は起動したシェルが死ぬと道連れ)。`pkill -f` は自分のシェルに当たるので使わない。
+
+## 方針転換(2026-12-08 夕): 汎用の高速 H3 へ
+
+r-n-v(トーキングヘッド)向けの前提をエンジンの既定から外し、H3 本来の能力(t2va / fl2va / ref2va、場面の生成、H3 自身の音声)を
+速くするエンジンにする。ユーザーの決定: **32GB を守る・最初は t2va・形は 352×640 と 640×352・1 本 7.29 秒まで**。
+
+### 既定から外して「任意指定」に下げるもの(コードは残す)
+先頭・末尾の固定(pins)、vocal_lock(音声行の固定)、固定のプロンプト文、静止潜在を混ぜる処理(H3FAST_PRIOR_LEAK)、hqdn3d、
+参照の縦横比切り出し、音声で分割するワークフロー。これらは「静止した人物が話す」用の誘導で、場面の生成ではカメラの動き・
+場面転換・環境音を禁止してしまう(顔アップへ切り替わるのは ref2va の学習した判断で、一般用途では能力)。
+
+### 段階 A: t2va(常駐 1 系統 + 切替)
+1. base `transformer` を ck-w4a8 キャッシュ(12.5GB、`transformer_base_pruned_ck_w4a8`)から読み、fl2v turbo 4 step LoRA(base にも
+   効く。movie-server と同じ)を融合、compile。評価回数の既定は 4(蒸留 LoRA の設計値。3 は速度優先の選択肢)。
+2. 32GB では ref と base を同居させない。使わない方は `_PinnedPark` でピン留めホストへ退避し、モード切替で入れ替える(13GB、目標 1〜2 秒)。
+   pinned RAM は +12.5GiB(計 ~48GiB)。配布条件の RAM 64GB は厳しくなる → 要再計測。
+3. Sol の 640×352 実行体: 2 つ常駐は 32GB に入らない見込み(1 つ 7.8GB)。構築時間と退避可否を測り、「形ごとに構築して退避」か
+   「1 形だけ常駐 + もう 1 形は VAE デコード」を選ぶ。
+4. t2va は参照画像が無いので TE の視覚塔(7.5s)を通らない。文章だけの符号化(0.3s 級)なので、本ごとにプロンプトが変わっても
+   初回コストは小さい(埋め込みキャッシュは不要になる)。
+5. API: `mode=t2va`、prompt / seconds / canvas / seed / steps。GUI にプロンプト欄とモード。
+6. 画質の確認: 3 プロンプト × 2 形で、評価 4 回と 3 回、movie-server の 96GB 構成(8 step・bf16)の出力を基準に比べる。
+   「速くなるだけで H3 の性質は保つ」の検証はここ。
+
+### 段階 B 以降
+fl2va(同じ base、端点画像の符号化を再利用)→ ref2va を任意指定の固定・vocal_lock 付きで残す → base の NVFP4 キャッシュ
+(bf16 pruned 38GB の取得、ディスク余裕 110GB)→ 次の本の TE を前の本のデノイズの裏で先読み → 導入スクリプト・README。
+
+### 今日の構図の検証(ref2va、トーキングヘッド用途の知見として残す)
+- 寄りは 1 回目の評価(t=0)で決まる。x0 推定と端点の静止潜在の cos: ≈0.91 きれいな全身 / 0.75〜0.85 二重露光 / <0.55 顔アップ。
+  従来設定は 12 seed 中「きれい」は 1 本だけ(寄り 8、二重露光 3)。
+- 初期ノイズに端点の静止潜在を 0.5〜1% 混ぜる(`H3FAST_PRIOR_LEAK`、σ 格子は従来のまま)と 12/12 がきれいな全身、目元のちらつき・口の動きは
+  従来並み、時間不変。5% 以上は参照の目の細部が重なってちらつく。σ<1 から始める静止プライアはちらつき 3 倍、ぼかした潜在は出力もぼける。
+- 検知してやり直す方式は平均 +1.5s・最悪 +5s で、中間の値で通った本に二重露光が残る。
+- `pins._apply_static_prior` の添字の不具合(video_indices を latents の添字に使用 → CUDA assert)を修正。
+- 計測: `scripts/drift_metric.py`(構図)、`scripts/mouth_metric.py`(口と音声の相関・目元のちらつき・二重露光)、`scripts/sweep_prior.sh`。

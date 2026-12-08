@@ -173,6 +173,65 @@ def _apply_last_pin(pipe, state) -> None:
     logger.info("last_frame pin: last %d video rows pinned", n)
 
 
+def _static_frame_rows(pipe, state, lowpass: int = 0) -> torch.Tensor | None:
+    """端点画像の静止潜在(末尾固定の静止 22 コマの最後の潜在フレーム)を 1 フレーム分の行で返す。末尾固定が無ければ None。
+    lowpass > 1 なら潜在を空間方向に 1/lowpass へ平均して戻し(双線形)、構図だけを残す。"""
+    import hashlib
+
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import patchify_video_latents
+
+    img = getattr(_FRAME0_TL, "last_image", None)
+    if img is None:
+        return None
+    w, h = int(state.get("width")), int(state.get("height"))
+    lat = _PIN_LATENT_CACHE.get(("last22", w, h, hashlib.md5(img.tobytes()).hexdigest(), img.size))
+    if lat is None:
+        return None
+    z = lat[:, :, -1:]
+    if lowpass > 1:
+        f = torch.nn.functional
+        z2 = z[:, :, 0].float()
+        z = f.interpolate(f.avg_pool2d(z2, lowpass, ceil_mode=True), size=z2.shape[-2:], mode="bilinear",
+                          align_corners=False).unsqueeze(2).to(lat.dtype)
+    return patchify_video_latents(z, pipe.patch_size)
+
+
+def _first_step_drift(pipe, state, before: torch.Tensor, after: torch.Tensor) -> list[float] | None:
+    """1 回目の評価の前後の生成行から x0 の推定を逆算し(x_next = r·x_t + (1−r)·x0、r = σ1/σ0)、潜在フレームごとに
+    端点の静止潜在との cos 類似度を返す。構図が寄ると下がる(寄りは 1 回目で決まる)。"""
+    z = _static_frame_rows(pipe, state)
+    if z is None:
+        return None
+    s = pipe.scheduler.sigmas
+    r = float(s[1] / s[0])
+    x0 = (after.float() - r * before.float()) / (1.0 - r)
+    per_frame = z.shape[0]
+    n = x0.shape[0] // per_frame
+    x0 = x0[: n * per_frame].reshape(n, -1)
+    zf = z.to(x0.device).float().reshape(1, -1)
+    return torch.nn.functional.cosine_similarity(x0, zf, dim=1).tolist()
+
+
+def _apply_signal_leak(pipe, state, leak: float, lowpass: int = 0) -> bool:
+    """構図の誘導(2026-12-08): σ 格子は従来のまま(1 回目は t=0 = 純ノイズとして評価)、生成側の映像行の初期ノイズに
+    端点の静止潜在 z を leak だけ混ぜる(x = leak·z + (1−leak)·ε)。z をそのまま混ぜると参照の目の細部が生成された目と
+    コマごとに重なってちらつく(5% で 2 階差分 2 倍強)ので、lowpass で構図だけにして混ぜる。末尾固定(_apply_last_pin)の前に呼ぶ。"""
+    z = _static_frame_rows(pipe, state, lowpass)
+    if z is None or leak <= 0:
+        return False
+    latents = state.get("latents")
+    ncond = int(state.get("num_condition_video_rows"))
+    n_gen = latents.shape[0] - ncond
+    per_frame = z.shape[0]
+    if n_gen % per_frame:
+        logger.warning("signal leak: generated rows %d not a multiple of %d -- skipped", n_gen, per_frame)
+        return False
+    rows = z.to(latents.device, latents.dtype).repeat(n_gen // per_frame, 1)
+    latents[ncond:] = pipe.scheduler.scale_noise(rows, float(leak), latents[ncond:])
+    logger.info("signal leak: %d frames start at %.3f·z + %.3f·noise (lowpass %d)", n_gen // per_frame, leak, 1 - leak, lowpass)
+    return True
+
+
 def _apply_static_prior(pipe, state, sigmas: list[float]) -> bool:
     """構図の固定(2026-12-08): 生成側の映像行を純ノイズからではなく、端点画像の静止潜在 z を混ぜた x = t0·z + (1−t0)·ε から
     始める(t0 = 1 − sigmas[0])。sigma 格子も与えたものに差し替える(例 [0.9, 0.8, 0] → 評価 2 回)。
@@ -191,18 +250,18 @@ def _apply_static_prior(pipe, state, sigmas: list[float]) -> bool:
     if lat is None:
         return False
     latents = state.get("latents")
-    video_indices = state.get("video_indices")
     ncond = int(state.get("num_condition_video_rows"))
     per_frame = (int(state.get("latent_height")) // pipe.patch_size[1]) * (int(state.get("latent_width")) // pipe.patch_size[2])
-    gen = video_indices[ncond:].to(latents.device)
-    n_frames = gen.numel() // per_frame
-    if n_frames * per_frame != gen.numel():
-        logger.warning("static prior: generated rows %d not a multiple of %d -- skipped", gen.numel(), per_frame)
+    # latents は映像行だけ(条件行が先頭 ncond 行)。video_indices はパック済み系列での位置なので latents の添字には使えない
+    n_gen = latents.shape[0] - ncond
+    n_frames = n_gen // per_frame
+    if n_frames * per_frame != n_gen:
+        logger.warning("static prior: generated rows %d not a multiple of %d -- skipped", n_gen, per_frame)
         return False
     z = lat[:, :, -1:].to(latents.device).repeat(1, 1, n_frames, 1, 1)   # 静止クリップの定常潜在を全フレームに
     rows = patchify_video_latents(z, pipe.patch_size).to(latents.dtype)
     t0 = 1.0 - float(sigmas[0])
-    latents[gen] = pipe.scheduler.scale_noise(rows, t0, latents[gen])
+    latents[ncond:] = pipe.scheduler.scale_noise(rows, t0, latents[ncond:])
     # sigma 格子の差し替えと行ごとの timestep 計画の作り直し
     pipe.scheduler.set_timesteps(sigmas=list(sigmas), device=latents.device)
     state.set("timesteps", pipe.scheduler.timesteps)
