@@ -216,3 +216,93 @@ def resolve_turbo_lora_scale(lora_format: str, lora_path: str | None = None) -> 
     scale = 1.0 if lora_format == "comfy" else 0.094
     logger.info("turbo LoRA scale resolved: %.4f (source=format-default, format=%s)", scale, lora_format)
     return scale
+
+
+# --- 移植: diffusers ネイティブ形式(lightx2v)の LoRA を Linear に巻く ---
+def _get_module_by_dotted_path(root: torch.nn.Module, path: str) -> torch.nn.Module:
+    obj = root
+    for part in path.split("."):
+        obj = obj[int(part)] if part.isdigit() else getattr(obj, part)
+    return obj
+
+
+def _set_module_by_dotted_path(root: torch.nn.Module, path: str, value: torch.nn.Module) -> None:
+    *parent_parts, leaf = path.split(".")
+    parent = root
+    for part in parent_parts:
+        parent = parent[int(part)] if part.isdigit() else getattr(parent, part)
+    if leaf.isdigit():
+        parent[int(leaf)] = value
+    else:
+        setattr(parent, leaf, value)
+
+
+def apply_diffusers_turbo_lora(transformer, lora_path: str, scale: float) -> int:
+    """diffusers ネイティブキーの turbo LoRA (lightx2v 版) を融合なしで巻く。
+
+    `apply_turbo_lora()` (comfy 版) との違い: `fuse_projections()` も
+    `delattr(to_q/to_k/to_v)` も**呼ばない** -- キーのドット付きパスがそのまま
+    モジュールパスなのでキーマップも不要。`torch.cat` を一切呼ばないため、torchao
+    int8 量子化済み transformer にもそのまま適用できる (`Int8Tensor` の base(x) は
+    weight-only 量子化なので出力 dtype は入力活性化 (bf16) に従い、bf16 の LoRA
+    デルタとの加算に dtype 不整合は無い -- torchao 0.17.0 の int8_tensor.py で確認)。
+    2026-08-08 のスパイク (`scripts/probe_lightx2v_turbo.py`) で int8 への適用と
+    4steps の品質を実測済み。
+
+    注意: `H3_INT8_MODULES_TO_NOT_CONVERT` に `token_refiner` が入っているため、int8
+    モードでは transformer_blocks 側 (300モジュール) が int8 ベース + bf16 デルタ、
+    token_refiner 側 (12モジュール) が bf16 ベース + bf16 デルタの混在になる --
+    スパイクで生成まで通ることを確認済み (実害は観測されていない)。
+
+    既に comfy 版が適用済み (= `fused_projections` が真で to_q が無い) の transformer
+    には適用できないので、事前に検出して明確に拒否する。返り値は巻いた Linear 数
+    (このチェックポイントでは 312 = 50ブロック×6 + refiner 2ブロック×6)。
+    """
+    from safetensors.torch import load_file
+
+    from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Attention
+
+    for module in transformer.modules():
+        if isinstance(module, MiniMaxH3Attention) and getattr(module, "fused_projections", False):
+            raise RuntimeError(
+                "transformer の QKV が既に融合されています (comfy 版 turbo LoRA を適用済み?)。"
+                "diffusers ネイティブ LoRA は未融合の to_q/to_k/to_v を対象とするため適用できません。"
+            )
+
+    t_load = time.time()
+    lora_sd = load_file(lora_path)
+    # キー形式の正規化: lightx2v 版は `<path>.lora_A.default.weight`、PDMD 版
+    # (pdmd2026/pdmd_{2,4}NFE_lora) は `transformer.<path>.lora_A.weight`。どちらも
+    # `<path>.lora_A.default.weight` へ揃える (既存の lightx2v ファイルは無変更で通る)。
+    _norm: dict[str, torch.Tensor] = {}
+    for k, v in lora_sd.items():
+        nk = k[len("transformer."):] if k.startswith("transformer.") else k
+        nk = nk.replace(".lora_A.weight", ".lora_A.default.weight").replace(
+            ".lora_B.weight", ".lora_B.default.weight"
+        )
+        _norm[nk] = v
+    lora_sd = _norm
+    paths = sorted({k.rsplit(".lora_", 1)[0] for k in lora_sd if ".lora_" in k})
+    device = next(transformer.parameters()).device
+    n_wrapped = 0
+    for path in paths:
+        lora_a = lora_sd[f"{path}.lora_A.default.weight"].to(device=device, dtype=torch.bfloat16)
+        lora_b = lora_sd[f"{path}.lora_B.default.weight"].to(device=device, dtype=torch.bfloat16)
+        base_linear = _get_module_by_dotted_path(transformer, path)
+        if not isinstance(base_linear, torch.nn.Linear):
+            raise RuntimeError(
+                f"expected transformer.{path} to be an nn.Linear, got {type(base_linear).__name__}"
+            )
+        if lora_a.shape[1] != base_linear.in_features or lora_b.shape[0] != base_linear.out_features:
+            raise RuntimeError(
+                f"turbo LoRA shape mismatch for {path!r}: lora_A={tuple(lora_a.shape)} "
+                f"lora_B={tuple(lora_b.shape)} vs in_features={base_linear.in_features} "
+                f"out_features={base_linear.out_features}"
+            )
+        _set_module_by_dotted_path(transformer, path, _TurboLoRALinear(base_linear, lora_a, lora_b, scale=scale))
+        n_wrapped += 1
+    logger.info(
+        "diffusers-native turbo LoRA applied: %d Linear layers wrapped (scale=%.3f) from %s in %.2fs",
+        n_wrapped, scale, lora_path, time.time() - t_load,
+    )
+    return n_wrapped
