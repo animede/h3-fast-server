@@ -80,4 +80,38 @@ scripts/        setup(依存と重みの取得、量子化キャッシュの作�
   まだ import して動かしてはいない(エンジン本体が無い)。
 - `docs/port-notes-*.txt`: engine.py を書くときの手本として、移植元の generate_ref2va(1,004 行)/ transformer_ref の読み込み /
   TE の読み込み / deferred decode / LoRA 適用を切り出したもの。設計に沿って段取りを削り、常駐前提で書き直す。
-- 次: `config.py`(32gb-blackwell の固定値)→ `engine.py`(常駐の組み立て、generate_ref2va)→ 352×640・7.29 秒クリップの連続生成 4.2s の再現。
+- `config.py` / `engine.py` を書き、常駐エンジンが実機(PRO 6000)で通った: 読み込み 47〜52s、6〜6.9 秒クリップ 4.3〜4.8s
+  (denoise 3.1〜3.4、Sol decode 0.6、書き出し 0.45)、画は本番同等(目元のちらつき 2.31、口と音声の相関 0.39、端点 33dB)。
+- デモ GUI(:8795、`run_demo.sh`)を常駐エンジンに直結(`backends/native.py`、H3FAST_BACKEND=native 既定)。起動時に灰色画像 +
+  無音の最短クリップで暖機(45s)。`GET /api/debug/mem` で常駐の内訳。
+- VRAM: 末尾固定の静止 22 コマ符号化が +10GB(ピーク 38.5GB)→ その間だけ transformer_ref(12.97GiB)を pinned へ退避(`_PinnedPark`)、
+  video VAE(4.85GiB)は符号化の窓以外は退避 → 常駐 22.7GB・ピーク 25.6〜26.0GB。速度は不変。
+- 新しい参照ごとの初回コスト 22〜25s の内訳: TE の参照 prefix 符号化 14〜16s(**視覚塔が 7.4〜7.8s、LM は 0.25s** —
+  1 枚の ViT で 7 秒は異常、torch profiler で追う。`scripts/probe_te_prefix.py`)+ 端点の符号化 2.5〜4s(退避込み)。
+
+### 未解決(次のセッションで)
+
+1. **全身の参照が顔アップに寄る**(ref2va の口パク学習が顔中心。seed 次第で 6.86s の 8 seed 中 4、5.0s で 3、クリップ全体が寄る)。
+   プロンプト(`framing` auto/medium/full)は蒸留経路(CFG なし)では効かない。
+   対策候補を実装済み・未検証: `pins._apply_static_prior`(環境変数 `H3FAST_PRIOR_SIGMAS=0.9,0.8`)— 生成側の映像行を
+   端点画像の静止潜在 z で `x = 0.1·z + 0.9·ε` から始め、σ 格子を [0.9, 0.8, 0] に差し替える(評価 2 回のまま)。
+   検証手順は `/tmp/claude-1000/sweep.sh`(消えていたら: 寄った seed 1005/1008/1009/1011 と寄らない 1006/1012 を
+   `data/d8dc28c14cb0/chunk-001.wav` で回し、`drift.py` = 参照との 44×80 グレー相関(全身 ≈1.0、顔アップ ≈0.3)で判定)。
+   効かなければ「逸脱検知(フレームと参照の相関)+ 別 seed で自動リトライ」。口の動きが弱くならないかも見る。
+2. 視覚塔 7.5s の原因(上記)。
+3. ホスト RAM: エンジンは pinned で ~36GiB(TE 13 + transformer_ref マスター 13 + VAE 4.85 + Sol 参照 fp32)。他アプリと同居すると
+   125GB の箱でも OOM killer に落ちた(2026-12-08 12:58)。配布条件は「32GB GPU + RAM 64GB 以上、単独」。
+4. ディスク: `/` が 1.7T / 1.8T(残り 15GB)。`~/.cache/huggingface` 420GB、`minimax-h3/models` 146GB。整理はユーザー判断。
+5. その先: fl2va / t2va を同じ常駐で(base compile フックの修正、t2va は 4 step)→ ワークフロー → API(同期 / ジョブ / SSE)→ MCP
+   → 導入スクリプト(キャッシュは初回に作る)→ README 日英 → GitHub `animede/h3-fast-engine`(公開/非公開はユーザー確認)。
+
+### 起動のしかた(この箱)
+
+```
+systemd-run --user --unit aivis-$(date +%s) -p OOMPolicy=continue --setenv=CUDA_VISIBLE_DEVICES=1 \
+  -p WorkingDirectory=$HOME/AivisSpeech-Engine $HOME/AivisSpeech-Engine/.venv/bin/python run.py --use_gpu --port 10101
+systemd-run --user --unit h3fast-demo-$(date +%s) -p OOMPolicy=continue --setenv=CUDA_VISIBLE_DEVICES=0 \
+  -p WorkingDirectory=$HOME/h3-fast-engine -p StandardOutput=file:/tmp/claude-1000/h3fast-demo.log -p StandardError=file:/tmp/claude-1000/h3fast-demo.log \
+  $HOME/h3-fast-engine/run_demo.sh
+```
+`--scope` ではなく service にする(scope は起動したシェルが死ぬと道連れ)。`pkill -f` は自分のシェルに当たるので使わない。

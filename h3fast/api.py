@@ -62,9 +62,11 @@ async def index():
 @app.post("/api/jobs")
 async def create_job(image: UploadFile = File(...), audio: UploadFile | None = File(None), text: str = Form(""),
                      canvas: str = Form("352x640"), steps: int = Form(3), seed: int = Form(1004),
-                     pin_all: bool = Form(True), nr: bool = Form(True)):
+                     pin_all: bool = Form(True), nr: bool = Form(True), framing: str = Form("auto")):
     if canvas not in CANVASES:
         raise HTTPException(400, f"canvas は {list(CANVASES)} から")
+    if framing not in workflow.FRAMING:
+        raise HTTPException(400, f"framing は {list(workflow.FRAMING)} から")
     if audio is None and not text.strip():
         raise HTTPException(400, "音声ファイルか文章のどちらかが必要です")
     job_id = uuid.uuid4().hex[:12]
@@ -81,7 +83,7 @@ async def create_job(image: UploadFile = File(...), audio: UploadFile | None = F
     jobs[job_id] = job
     w, h = CANVASES[canvas]
     asyncio.create_task(workflow.run_job(job, backend, work, image=img, audio=aud, width=w, height=h, steps=steps, seed=seed,
-                                         pin_all=pin_all, nr="hqdn3d=0:0:4:4" if nr else None))
+                                         pin_all=pin_all, nr="hqdn3d=0:0:4:4" if nr else None, framing=framing))
     return job.to_dict()
 
 

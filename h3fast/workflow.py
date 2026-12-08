@@ -21,13 +21,28 @@ logger = logging.getLogger(__name__)
 FPS = 24
 MAX_CLIP_SECONDS = 7.25      # Sol の固定長 52 潜在(7.29s)の内側
 MIN_CLIP_SECONDS = 2.3       # バックエンドの下限(56 コマ)
-PROMPT = ("The person in the reference image speaks naturally to the camera, front-facing or three-quarter view. "
-          "The lips, teeth, and jaw move in sync with the supplied speech audio and rest closed in silence. "
-          "Preserve the exact identity and appearance of the reference. Keep the head and body nearly still. "
-          "Allow only tiny natural blinking and breathing. No hand gestures, nodding, swaying, broad poses, or "
-          "exaggerated facial expressions. Stable camera. Keep the exact background, lighting and clothing of the reference "
-          "image. Medium shot framed exactly like the reference image: head, shoulders and chest visible, same camera "
-          "distance as the reference, the camera does not zoom in or push in.")
+# プロンプトは「画角」の句だけ差し替える。r-n-v 由来の文は「Medium shot: head, shoulders and chest visible」と胸上を明示していて、
+# 全身の参照でも胸上に寄ってしまう(端点固定で全身に戻るので、途中で寄って戻る)。
+_PROMPT_BASE = ("The person in the reference image speaks naturally to the camera, front-facing or three-quarter view. "
+                "The lips, teeth, and jaw move in sync with the supplied speech audio and rest closed in silence. "
+                "Preserve the exact identity and appearance of the reference. Keep the head and body nearly still. "
+                "Allow only tiny natural blinking and breathing. No hand gestures, nodding, swaying, broad poses, or "
+                "exaggerated facial expressions. Stable camera. Keep the exact background, lighting and clothing of the reference "
+                "image. ")
+FRAMING = {
+    "auto": ("Framed exactly like the reference image: the same crop and the same camera distance as the reference, "
+             "the camera does not zoom in or push in."),
+    "medium": ("Medium shot framed exactly like the reference image: head, shoulders and chest visible, same camera "
+               "distance as the reference, the camera does not zoom in or push in."),
+    "full": ("Full body shot framed exactly like the reference image: the whole body from head to feet stays visible, "
+             "the figure keeps the same size and position in the frame as in the reference, the camera does not zoom in, "
+             "push in, or crop to the face."),
+}
+PROMPT = _PROMPT_BASE + FRAMING["medium"]   # 互換(r-n-v と同じ文)
+
+
+def build_prompt(framing: str = "auto") -> str:
+    return _PROMPT_BASE + FRAMING[framing]
 
 
 def crop_to_aspect(src: Path, dst: Path, width: int, height: int) -> Path:
@@ -127,7 +142,7 @@ class JobState:
 
 
 async def run_job(job: JobState, backend, work: Path, *, image: Path, audio: Path, width: int, height: int,
-                  steps: int, seed: int, pin_all: bool, nr: str | None) -> None:
+                  steps: int, seed: int, pin_all: bool, nr: str | None, framing: str = "auto") -> None:
     """1 本の仕事: 参照と端点を用意 → 音声を分割 → チャンクを順に生成(前の本のデコードと重なるのはバックエンド任せ)→ 結合。"""
     try:
         ref = crop_to_aspect(image, work / "reference.png", width, height)
@@ -145,7 +160,7 @@ async def run_job(job: JobState, backend, work: Path, *, image: Path, audio: Pat
                 aud_id = await backend.upload(cwav)
                 first = end_id if (pin_all or i == 0) else None
                 tail = end_id if (pin_all or i == last) else None
-                res = await backend.generate_ref2va(prompt=PROMPT, width=width, height=height, seconds=sec, steps=steps,
+                res = await backend.generate_ref2va(prompt=build_prompt(framing), width=width, height=height, seconds=sec, steps=steps,
                                                     seed=seed + i, ref_id=ref_id, audio_id=aud_id,
                                                     first_frame_id=first, last_frame_id=tail, video_vf=nr)
                 out = work / f"chunk-{i:03}.mp4"

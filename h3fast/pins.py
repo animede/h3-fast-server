@@ -173,6 +173,49 @@ def _apply_last_pin(pipe, state) -> None:
     logger.info("last_frame pin: last %d video rows pinned", n)
 
 
+def _apply_static_prior(pipe, state, sigmas: list[float]) -> bool:
+    """構図の固定(2026-12-08): 生成側の映像行を純ノイズからではなく、端点画像の静止潜在 z を混ぜた x = t0·z + (1−t0)·ε から
+    始める(t0 = 1 − sigmas[0])。sigma 格子も与えたものに差し替える(例 [0.9, 0.8, 0] → 評価 2 回)。
+    ref2va は seed によって全身の参照でも顔アップに寄る(6.86s で 8 seed 中 4)が、プロンプトは蒸留経路(CFG なし)では効かない。
+    末尾固定の静止 22 コマ潜在(_PIN_LATENT_CACHE)を全フレームに敷くので、last_frame の指定が前提。timesteps ステップの後、
+    末尾固定(_apply_last_pin)の前に呼ぶ。"""
+    import hashlib
+
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import MiniMaxH3SetTimestepsStep, patchify_video_latents
+
+    img = getattr(_FRAME0_TL, "last_image", None)
+    if img is None or not sigmas:
+        return False
+    w, h = int(state.get("width")), int(state.get("height"))
+    lat = _PIN_LATENT_CACHE.get(("last22", w, h, hashlib.md5(img.tobytes()).hexdigest(), img.size))
+    if lat is None:
+        return False
+    latents = state.get("latents")
+    video_indices = state.get("video_indices")
+    ncond = int(state.get("num_condition_video_rows"))
+    per_frame = (int(state.get("latent_height")) // pipe.patch_size[1]) * (int(state.get("latent_width")) // pipe.patch_size[2])
+    gen = video_indices[ncond:].to(latents.device)
+    n_frames = gen.numel() // per_frame
+    if n_frames * per_frame != gen.numel():
+        logger.warning("static prior: generated rows %d not a multiple of %d -- skipped", gen.numel(), per_frame)
+        return False
+    z = lat[:, :, -1:].to(latents.device).repeat(1, 1, n_frames, 1, 1)   # 静止クリップの定常潜在を全フレームに
+    rows = patchify_video_latents(z, pipe.patch_size).to(latents.dtype)
+    t0 = 1.0 - float(sigmas[0])
+    latents[gen] = pipe.scheduler.scale_noise(rows, t0, latents[gen])
+    # sigma 格子の差し替えと行ごとの timestep 計画の作り直し
+    pipe.scheduler.set_timesteps(sigmas=list(sigmas), device=latents.device)
+    state.set("timesteps", pipe.scheduler.timesteps)
+    kna = float(pipe.keyframe_noise_aug)
+    plan = [tuple(t.to(latents.device) for t in MiniMaxH3SetTimestepsStep.build_row_timesteps(
+                state.get("video_indices"), state.get("audio_indices"), ncond, int(state.get("num_condition_audio_rows")),
+                state.get("text_indices").numel(), float(ts), float(ats), max(float(ts), kna), 1.0))
+            for ts, ats in zip(state.get("timesteps"), state.get("audio_timesteps"))]
+    state.set("row_timestep_plan", plan)
+    logger.info("static prior: %d frames x %d rows start at t0=%.3f, sigmas %s", n_frames, per_frame, t0, list(sigmas))
+    return True
+
+
 def _install_last_pin_hook():
     from diffusers.modular_pipelines.minimax_h3.denoise import MiniMaxH3LoopSchedulerStep
 

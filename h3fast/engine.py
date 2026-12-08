@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import os
 import time
 from pathlib import Path
 
@@ -159,6 +160,9 @@ class FastEngine:
             orig_rows = pins._inflate_vocal_lock_condition_rows(state, state.get("num_audio_latents"), pipe.audio_channels) if vl is not None else None
             pins._apply_frame0_pin(pipe, state)
             _, state = P._make_set_timesteps_step()(pipe, state)
+            prior = [float(x) for x in os.environ.get("H3FAST_PRIOR_SIGMAS", "").split(",") if x.strip()]
+            if prior:
+                pins._apply_static_prior(pipe, state, prior + [0.0])
             pins._apply_last_pin(pipe, state)
             timings["prepare_s"] = round(time.time() - t1, 3)
             # デノイズ

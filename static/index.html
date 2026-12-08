@@ -41,6 +41,7 @@
       <label>seed<input type="number" name="seed" value="1004" style="width:90px"></label>
     </div>
     <div class="row">
+      <label>画角<select name="framing"><option value="auto">参照のまま(自動)</option><option value="full">全身</option><option value="medium">胸上</option></select></label>
       <label class="row"><input type="checkbox" name="pin_all" checked> 全チャンクの先頭・末尾を固定</label>
       <label class="row"><input type="checkbox" name="nr" checked> hqdn3d</label>
     </div>
@@ -79,7 +80,7 @@ document.addEventListener("drop", e => {
 f.addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(f);
-  fd.set("pin_all", f.pin_all.checked); fd.set("nr", f.nr.checked);
+  fd.set("pin_all", f.pin_all.checked); fd.set("nr", f.nr.checked); fd.set("framing", f.framing.value);
   if (!fd.get("audio") || !fd.get("audio").size) fd.delete("audio");
   go.disabled = true; log.textContent = "投入中..."; tb.innerHTML = ""; v.removeAttribute("src");
   t0 = performance.now();
