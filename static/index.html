@@ -28,22 +28,29 @@
 </head>
 <body>
 <main>
-  <h1>h3-fast-engine demo — 参照画像 + 音声 → 口の合った動画(352×640、1 本数秒)</h1>
+  <h1>h3-fast-engine demo — MiniMax-H3 を常駐させて 1 本数秒(352×640 / 640×352、7.29 秒まで)</h1>
   <form id="f">
-    <label class="drop" data-for="image">参照画像(1 枚)— ここにドロップ、またはクリックして選択
-      <input type="file" name="image" accept="image/*" required><span class="name"></span></label>
-    <label class="drop" data-for="audio">音声ファイル(wav / mp3)— ここにドロップ、またはクリック。無ければ下の文章を TTS
-      <input type="file" name="audio" accept="audio/*"><span class="name"></span></label>
-    <label>文章(AivisSpeech で読み上げ)<textarea name="text" placeholder="音声ファイルが無いときに使います"></textarea></label>
     <div class="row">
-      <label>キャンバス<select name="canvas"><option>352x640</option><option>640x352</option><option>416x768</option></select></label>
-      <label>step<input type="number" name="steps" value="3" min="2" max="8" style="width:60px"></label>
+      <label>モード<select name="mode"><option value="t2va">t2va: 文章 → 映像 + 音声</option><option value="ref2va">ref2va: 参照画像 + 音声 → 口の合った動画</option></select></label>
+      <label>キャンバス<select name="canvas"><option>352x640</option><option>640x352</option></select></label>
       <label>seed<input type="number" name="seed" value="1004" style="width:90px"></label>
+      <label>評価回数<input type="number" name="steps" placeholder="既定" min="2" max="9" style="width:60px"></label>
     </div>
-    <div class="row">
-      <label>画角<select name="framing"><option value="auto">参照のまま(自動)</option><option value="full">全身</option><option value="medium">胸上</option></select></label>
-      <label class="row"><input type="checkbox" name="pin_all" checked> 全チャンクの先頭・末尾を固定</label>
-      <label class="row"><input type="checkbox" name="nr" checked> hqdn3d</label>
+    <div class="t2va-only">
+      <label>プロンプト(場面・動き・音)<textarea name="prompt" placeholder="A red vintage car drives along a coastal road at golden hour, camera follows from a low angle. Engine hum and ocean waves."></textarea></label>
+      <label>長さ(秒、7.29 まで)<input type="number" name="seconds" value="5" step="0.1" min="2.3" max="7.29" style="width:80px"></label>
+    </div>
+    <div class="ref2va-only" hidden>
+      <label class="drop" data-for="image">参照画像(1 枚)— ここにドロップ、またはクリックして選択
+        <input type="file" name="image" accept="image/*"><span class="name"></span></label>
+      <label class="drop" data-for="audio">音声ファイル(wav / mp3)— ここにドロップ、またはクリック。無ければ下の文章を TTS
+        <input type="file" name="audio" accept="audio/*"><span class="name"></span></label>
+      <label>文章(AivisSpeech で読み上げ)<textarea name="text" placeholder="音声ファイルが無いときに使います"></textarea></label>
+      <div class="row">
+        <label>画角<select name="framing"><option value="auto">参照のまま(自動)</option><option value="full">全身</option><option value="medium">胸上</option></select></label>
+        <label class="row"><input type="checkbox" name="pin_all"> 全チャンクの先頭・末尾を固定</label>
+        <label class="row"><input type="checkbox" name="nr"> hqdn3d</label>
+      </div>
     </div>
     <button id="go" type="submit">生成</button>
     <div id="log"></div>
@@ -57,6 +64,12 @@
 const f = document.getElementById("f"), go = document.getElementById("go"), log = document.getElementById("log");
 const v = document.getElementById("v"), tb = document.querySelector("#t tbody");
 let timer = null, t0 = 0;
+// モードで入力欄を切り替える
+function syncMode() {
+  const t2 = f.mode.value === "t2va";
+  f.querySelector(".t2va-only").hidden = !t2; f.querySelector(".ref2va-only").hidden = t2;
+}
+f.mode.addEventListener("change", syncMode); syncMode();
 // ファイル入力: ドラッグ & ドロップ(画面全体へのドロップは、画像なら参照、音声なら音声に振り分ける)
 function setFile(input, file) {
   const dt = new DataTransfer(); dt.items.add(file); input.files = dt.files;
@@ -82,6 +95,8 @@ f.addEventListener("submit", async (e) => {
   const fd = new FormData(f);
   fd.set("pin_all", f.pin_all.checked); fd.set("nr", f.nr.checked); fd.set("framing", f.framing.value);
   if (!fd.get("audio") || !fd.get("audio").size) fd.delete("audio");
+  if (!fd.get("image") || !fd.get("image").size) fd.delete("image");
+  if (!f.steps.value) fd.delete("steps");
   go.disabled = true; log.textContent = "投入中..."; tb.innerHTML = ""; v.removeAttribute("src");
   t0 = performance.now();
   const r = await fetch("/api/jobs", {method: "POST", body: fd});

@@ -38,17 +38,27 @@ class NativeBackend:
     async def generate_ref2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int, seed: int,
                               ref_id: str, audio_id: str, first_frame_id: str | None, last_frame_id: str | None,
                               video_vf: str | None) -> dict:
-        if (width, height) != (self.profile.width, self.profile.height):
-            raise RuntimeError(f"このプロファイルは {self.profile.width}x{self.profile.height} 固定です({width}x{height} は不可)")
         out = self.assets / f"out-{uuid.uuid4().hex}.mp4"
         first = Image.open(self._paths[first_frame_id]) if first_frame_id else None
         last = Image.open(self._paths[last_frame_id]) if last_frame_id else None
         res = await asyncio.to_thread(
-            self.engine.generate_ref2va, prompt=prompt, image=self._paths[ref_id], audio=self._paths[audio_id],
+            self.engine.generate_ref2va, prompt=prompt, image=self._paths[ref_id], audio=self._paths[audio_id], width=width, height=height,
             seconds=seconds, seed=seed, out=out, first_frame=first, last_frame=last, steps=steps, video_vf=video_vf)
-        keys = {"denoise_s": "denoise_time_s", "decode_s": "decode_time_s", "mux_s": "mux_time_s", "total_s": "total_elapsed_s",
-                "peak_vram_gb": "peak_vram_gb", "num_frames": "num_frames", "text_encode_s": "text_encode_s", "prepare_s": "prepare_s"}
-        return {"video_url": str(out), "timings": {v: res.get(k) for k, v in keys.items()}}
+        return {"video_url": str(out), "timings": _timings(res)}
+
+    async def generate_t2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int | None, seed: int,
+                            video_vf: str | None) -> dict:
+        out = self.assets / f"out-{uuid.uuid4().hex}.mp4"
+        res = await asyncio.to_thread(self.engine.generate_t2va, prompt=prompt, width=width, height=height, seconds=seconds, seed=seed,
+                                      out=out, steps=steps, video_vf=video_vf)
+        return {"video_url": str(out), "timings": _timings(res)}
 
     async def download(self, url: str, target: Path) -> None:
         shutil.move(url, target)
+
+
+def _timings(res: dict) -> dict:
+    keys = {"denoise_s": "denoise_time_s", "decode_s": "decode_time_s", "mux_s": "mux_time_s", "total_s": "total_elapsed_s",
+            "peak_vram_gb": "peak_vram_gb", "num_frames": "num_frames", "text_encode_s": "text_encode_s", "prepare_s": "prepare_s",
+            "switch_s": "switch_s", "sol_rebuild_s": "sol_rebuild_s"}
+    return {v: res.get(k) for k, v in keys.items()}

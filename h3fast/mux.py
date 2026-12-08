@@ -58,7 +58,7 @@ def frames_to_uint8(video_tensor: torch.Tensor, chunk: int = _FRAMES_TO_UINT8_CH
 
 
 def _mux_mp4_ffmpeg(frames_uint8: np.ndarray, audio_np: np.ndarray, sampling_rate: int, fps: int, mp4_path: Path,
-                    mute: bool, vf: str) -> None:
+                    mute: bool, vf: str | None) -> None:
     import subprocess
     import tempfile
     import wave
@@ -80,7 +80,7 @@ def _mux_mp4_ffmpeg(frames_uint8: np.ndarray, audio_np: np.ndarray, sampling_rat
                 w.setframerate(sampling_rate)
                 w.writeframes(audio_i16.T.tobytes())
             cmd += ["-i", wav_path, "-map", "0:v", "-map", "1:a", "-c:a", "aac"]
-        cmd += ["-vf", f"{vf},format=yuv420p", "-c:v", "libx264", "-crf", crf, "-preset", preset,
+        cmd += ["-vf", f"{vf},format=yuv420p" if vf else "format=yuv420p", "-c:v", "libx264", "-crf", crf, "-preset", preset,
                 "-movflags", "+faststart", str(mp4_path)]
         proc = subprocess.run(cmd, input=np.ascontiguousarray(frames_uint8).tobytes(), capture_output=True)
         if proc.returncode:

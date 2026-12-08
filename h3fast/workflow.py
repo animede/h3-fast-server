@@ -141,6 +141,27 @@ class JobState:
                 "chunks": [c.__dict__ for c in self.chunks]}
 
 
+async def run_t2va_job(job: JobState, backend, work: Path, *, prompt: str, seconds: float, width: int, height: int,
+                       steps: int | None, seed: int, nr: str | None) -> None:
+    """t2va の 1 本(参照なし、音声も H3 が作る)。長さは 1 本の上限(MAX_CLIP_SECONDS)に丸める。"""
+    try:
+        sec = max(MIN_CLIP_SECONDS, min(MAX_CLIP_SECONDS, seconds))
+        job.chunks = [ChunkState(0, sec)]
+        job.status = "generating"; c = job.chunks[0]; c.status = "generating"
+        res = await backend.generate_t2va(prompt=prompt, width=width, height=height, seconds=sec, steps=steps, seed=seed, video_vf=nr)
+        out = work / "chunk-000.mp4"
+        await backend.download(res["video_url"], out)
+        (work / "result.mp4").write_bytes(out.read_bytes())
+        c.video, c.timings, c.status = out.name, res.get("timings", {}), "done"
+        job.video, job.status = "result.mp4", "done"
+    except Exception as exc:  # noqa: BLE001
+        job.status, job.error = "failed", str(exc)[:500]
+        logger.exception("job %s failed", job.id)
+    finally:
+        job.finished_at = time.time()
+        (work / "job.json").write_text(json.dumps(job.to_dict(), ensure_ascii=False, indent=1))
+
+
 async def run_job(job: JobState, backend, work: Path, *, image: Path, audio: Path, width: int, height: int,
                   steps: int, seed: int, pin_all: bool, nr: str | None, framing: str = "auto") -> None:
     """1 本の仕事: 参照と端点を用意 → 音声を分割 → チャンクを順に生成(前の本のデコードと重なるのはバックエンド任せ)→ 結合。"""

@@ -151,3 +151,14 @@ fl2va(同じ base、端点画像の符号化を再利用)→ ref2va を任意指
 - 検知してやり直す方式は平均 +1.5s・最悪 +5s で、中間の値で通った本に二重露光が残る。
 - `pins._apply_static_prior` の添字の不具合(video_indices を latents の添字に使用 → CUDA assert)を修正。
 - 計測: `scripts/drift_metric.py`(構図)、`scripts/mouth_metric.py`(口と音声の相関・目元のちらつき・二重露光)、`scripts/sweep_prior.sh`。
+
+### 段階 A の結果(2026-12-08 夜、PRO 6000 で 32GB の構成を模擬)
+- 計測(`scripts/probe_stage_a.py`): base の読み込み 1.5s / 12.5GB(ck-w4a8 キャッシュ、fl2v 4 step LoRA 312 層・強度は metadata の 1.0、
+  映像 shift 6)。ref ⇔ base の切替は復帰 0.35〜0.46s・退避 0.05s(初回だけ pinned 作成 12〜13s)。Sol の実行体は 1 つ 7.8GB で
+  2 つ常駐は 30.5GB → 1 つだけ常駐し、形が変わると「捨てる → fp32 本体を GPU へ → 構築 → 本体を CPU へ」(3.5〜3.9s、ピーク 31.2GB)。
+- t2va 7.29s・評価 4 回: 7.4s(文章の符号化 0.36、denoise 6.0 = 1.5 × 4、Sol 0.6、書き出し 0.4)。評価 3 回は 5.9s だが 640×352 で標識が
+  浮くなどの破綻 → 既定 4 回。6 秒クリップは 7.1s。カメラの移動・雨の反射・波・エンジン音まで出る(H3 本来の場面生成)。
+- 実装: engine に base を 2 系統目として常駐(ref を退避してから読む)、`_use_variant`、`_ensure_sol_shape`、`generate_t2va`、
+  warmup は両系統。API `mode=t2va|ref2va`、GUI にモード・プロンプト・長さ。固定・hqdn3d は既定 off(ref2va の任意指定)。
+- 残り: Sol の作り直しのピーク 31.2GB は 32GB に近すぎる(本体を bf16 で置く・denoise と重ねない、で 28GB 級へ)。
+  画質の基準比較(movie-server 96GB・8 step・bf16 と同じプロンプト・seed)。fl2va。

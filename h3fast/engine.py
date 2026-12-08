@@ -32,7 +32,9 @@ class FastEngine:
         self.gen_lock = threading.Lock()      # TE + denoise(GPU の主担当)
         self.decode_lock = threading.Lock()   # Sol デコード(前の本のデコードと次の denoise が重なる)
         self.loaded = False
-        self._ref_park: _PinnedPark | None = None   # transformer_ref: 末尾固定の符号化の間だけ退避
+        self._ref_park: _PinnedPark | None = None   # transformer_ref: base を使う間と、末尾固定の符号化の間は退避
+        self._base_park: _PinnedPark | None = None  # transformer(base): ref を使う間は退避
+        self._variant: str | None = None            # GPU に置いてある系統("ref" / "base")
         self._vae_park: _PinnedPark | None = None   # video VAE: 符号化の窓の間だけ GPU に置く
 
     # ------------------------------------------------------------------ 常駐
@@ -83,11 +85,23 @@ class FastEngine:
         tr.set_attention_backend(p.attn_backend)
         quant.compile_transformer_blocks(tr)
         t_tr = time.time(); logger.info("transformer_ref resident (LoRA %d layers, compiled, %.1fs). %s", n, t_tr - t_te, _gpu())
+        # transformer(base、t2va / fl2va 用)。32GB では ref と同居させないので、ref を pinned へ退避してから読む
+        self._ref_park = _PinnedPark("transformer_ref", tr); self._ref_park.park()
+        if not (C.BASE_CACHE_DIR / "config.json").exists():
+            raise RuntimeError(f"transformer(base)の量子化キャッシュがありません: {C.BASE_CACHE_DIR}(初回は setup で作る)")
+        base = quant.load_pruned_ref_from_cache(C.BASE_CACHE_DIR, snapshot, DEVICE, 256, quant=p.base_quant)
+        lora_b = hf_hub_download(C.LORA_REPO, C.LORA_FILE_BASE)
+        nb = lora.apply_diffusers_turbo_lora(base, lora_b, _lora_scale_from_metadata(lora_b))
+        base.set_attention_backend(p.attn_backend)
+        quant.compile_transformer_blocks(base)
+        pipe.transformer = base
+        self._base_park = _PinnedPark("transformer", base)
+        self._variant = "base"; pipe.scheduler.set_shift(C.VIDEO_SHIFT_BASE)
+        t_b = time.time(); logger.info("transformer (base) resident (LoRA %d layers, compiled, %.1fs; ref parked). %s", nb, t_b - t_tr, _gpu())
         # Sol(高速エンジン、事前構築、fp32 本体は構築後に CPU へ)
         self.sol = sol._SolDecodeVAE(pipe.vae.config, DEVICE)
         self.sol._runner = None
         pins._install_last_pin_hook()
-        self._ref_park = _PinnedPark("transformer_ref", pipe.transformer_ref)
         self._vae_park = _PinnedPark("vae", pipe.vae)
         self._vae_park.park()   # 符号化の窓でだけ戻す(常駐 −4.85GiB)
         self.pipe = pipe; self.loaded = True
@@ -95,11 +109,56 @@ class FastEngine:
         torch.cuda.reset_peak_memory_stats(DEVICE)  # 以後の peak_vram_gb は生成のもの(読み込み時の一時ピークを含めない)
         return _gpu()
 
+    # ------------------------------------------------------------------ 系統の切替と Sol の形
+    def _use_variant(self, variant: str) -> float:
+        """"ref"(ref2va)か "base"(t2va / fl2va)を GPU に置き、もう一方を pinned へ退避する(実測 0.4s)。映像 shift も合わせる。
+        gen_lock の中で呼ぶ。"""
+        if self._variant == variant:
+            return 0.0
+        t0 = time.time()
+        if variant == "ref":
+            self._base_park.park(); self._ref_park.restore(); self.pipe.scheduler.set_shift(C.VIDEO_SHIFT_REF)
+        elif variant == "base":
+            self._ref_park.park(); self._base_park.restore(); self.pipe.scheduler.set_shift(C.VIDEO_SHIFT_BASE)
+        else:
+            raise ValueError(variant)
+        self._variant = variant
+        dt = time.time() - t0
+        logger.info("variant -> %s (%.2fs). %s", variant, dt, _gpu())
+        return dt
+
+    def _check_shape(self, width: int, height: int) -> None:
+        if (width, height) not in self.p.shapes:
+            raise ValueError(f"このプロファイルの形は {['x'.join(map(str, s)) for s in self.p.shapes]} です({width}x{height} は不可)")
+
+    def _ensure_sol_shape(self, width: int, height: int) -> float:
+        """Sol の高速実行体は 1 つ(7.8GB)だけ常駐。形が違えば古いものを捨ててから作り直す(fp32 本体 6.5GB を構築の間だけ GPU へ。
+        実測 ~2s、ピーク +6.5GB)。decode_lock の中で呼ぶ。"""
+        dec = self.sol._dec
+        key = (self.p.sol_pad_t, height // 16, width // 16)
+        if key in dec._engines:
+            return 0.0
+        t0 = time.time()
+        while dec._engines:
+            dec._engines.popitem(last=False)
+        torch.cuda.synchronize(DEVICE); torch.cuda.empty_cache()
+        dec.model.to(DEVICE)
+        try:
+            with torch.inference_mode(False), torch.no_grad():
+                dec._get(*key)
+                dec.decode_rgb_uint8(torch.zeros(1, key[0], 24, key[1], key[2], device=DEVICE, dtype=torch.bfloat16))
+        finally:
+            dec.model.to("cpu"); torch.cuda.synchronize(DEVICE); torch.cuda.empty_cache()
+        dt = time.time() - t0
+        logger.info("Sol engine rebuilt for (T,H,W)=%s in %.2fs. %s", key, dt, _gpu())
+        return dt
+
     # ------------------------------------------------------------------ 生成
     def generate_ref2va(self, *, prompt: str, image: Path, audio: Path, seconds: float, seed: int, out: Path,
                         first_frame: Image.Image | None = None, last_frame: Image.Image | None = None,
-                        steps: int | None = None, video_vf: str | None = None, mute: bool = False) -> dict:
-        """参照画像 1 枚 + 音声(vocal_lock で固定)→ mp4。先頭・末尾は指定画像で固定できる。"""
+                        steps: int | None = None, video_vf: str | None = None, mute: bool = False,
+                        width: int | None = None, height: int | None = None) -> dict:
+        """参照画像 1 枚 + 音声(vocal_lock で固定)→ mp4。先頭・末尾は指定画像で固定できる(トーキングヘッド向けの任意指定)。"""
         from diffusers.modular_pipelines import PipelineState
         from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3AudioReference, MiniMaxH3ImageReference
         from diffusers.modular_pipelines.minimax_h3.before_denoise import (
@@ -115,6 +174,8 @@ class FastEngine:
         assert self.loaded, "load() が先"
         p, pipe = self.p, self.pipe
         steps = steps or p.steps
+        width, height = width or p.width, height or p.height
+        self._check_shape(width, height)
         t_start = time.time(); timings: dict = {}
         phase_peaks: dict[str, float] = {}
 
@@ -125,8 +186,9 @@ class FastEngine:
         references = [MiniMaxH3ImageReference.from_file(str(image)), MiniMaxH3AudioReference.from_file(str(audio))]
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock:
+            timings["switch_s"] = round(self._use_variant("ref"), 3)
             state = PipelineState()
-            for k, v in (("prompt", prompt), ("references", references), ("height", p.height), ("width", p.width),
+            for k, v in (("prompt", prompt), ("references", references), ("height", height), ("width", width),
                          ("num_frames", num_frames), ("generator", torch.Generator(device="cpu").manual_seed(seed)),
                          ("num_inference_steps", steps), ("output_type", "pt"), ("attention_kwargs", None),
                          ("latents", None), ("audio_latents", None)):
@@ -231,13 +293,8 @@ class FastEngine:
         # デコード(別ロック: 次の本の denoise と重なる)と書き出し
         with self.decode_lock, torch.no_grad():
             t3 = time.time()
-            mean = torch.tensor(pipe.vae.config.latents_mean, device=DEVICE).view(1, -1, 1, 1, 1)
-            std = torch.tensor(pipe.vae.config.latents_std, device=DEVICE).view(1, -1, 1, 1, 1)
-            frames_uint8 = self.sol.decode_uint8(lat * std + mean)
-            a_mean = torch.tensor(pipe.audio_vae.config.latents_mean, device=DEVICE).view(1, -1, 1)
-            a_std = torch.tensor(pipe.audio_vae.config.latents_std, device=DEVICE).view(1, -1, 1)
-            audio = pipe.audio_vae.decode(alat * a_std + a_mean, return_dict=False)[0].float().permute(1, 0, 2)
-            audio_np = audio[0].cpu().numpy()
+            timings["sol_rebuild_s"] = round(self._ensure_sol_shape(width, height), 3)
+            frames_uint8, audio_np = self._decode(lat, alat)
             timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
             del lat, alat
         t4 = time.time()
@@ -246,6 +303,87 @@ class FastEngine:
         timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
                        peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)
         logger.info("ref2va done: %s", timings)
+        return {"mp4_path": str(out), **timings}
+
+    def _decode(self, lat, alat):
+        """映像潜在を Sol で uint8 のコマに、音声潜在を audio VAE で波形に。decode_lock の中で呼ぶ。"""
+        pipe = self.pipe
+        mean = torch.tensor(pipe.vae.config.latents_mean, device=DEVICE).view(1, -1, 1, 1, 1)
+        std = torch.tensor(pipe.vae.config.latents_std, device=DEVICE).view(1, -1, 1, 1, 1)
+        frames_uint8 = self.sol.decode_uint8(lat * std + mean)
+        a_mean = torch.tensor(pipe.audio_vae.config.latents_mean, device=DEVICE).view(1, -1, 1)
+        a_std = torch.tensor(pipe.audio_vae.config.latents_std, device=DEVICE).view(1, -1, 1)
+        audio = pipe.audio_vae.decode(alat * a_std + a_mean, return_dict=False)[0].float().permute(1, 0, 2)
+        return frames_uint8, audio[0].cpu().numpy()
+
+    def generate_t2va(self, *, prompt: str, seconds: float, seed: int, out: Path, width: int | None = None, height: int | None = None,
+                      steps: int | None = None, video_vf: str | None = None, mute: bool = False) -> dict:
+        """文章 → 映像 + 音声(H3 自身が音声も作る)。参照画像なし。公式の t2va ブロック列をそのまま使う(段階 A の計測: 352×640・7.29s・
+        評価 4 回で 7.4s = 文章の符号化 0.36 + denoise 6.0 + Sol 0.6 + 書き出し 0.4)。"""
+        from diffusers.modular_pipelines import PipelineState
+        from diffusers.modular_pipelines.minimax_h3.before_denoise import (
+            MiniMaxH3NoKeyframeAnchorsStep, MiniMaxH3PrepareLatentsStep, MiniMaxH3PrepareLayoutStep,
+        )
+        from diffusers.modular_pipelines.minimax_h3.decoders import MiniMaxH3AfterDenoiseStep
+        from diffusers.modular_pipelines.minimax_h3.denoise import MiniMaxH3DenoiseStep
+        from diffusers.modular_pipelines.minimax_h3.encoders import MiniMaxH3TextEncoderStep
+
+        from h3fast import mux, prompt as P
+
+        assert self.loaded, "load() が先"
+        p, pipe = self.p, self.pipe
+        steps = steps or p.t2va_steps
+        width, height = width or p.width, height or p.height
+        self._check_shape(width, height)
+        t_start = time.time(); timings: dict = {}
+        phase_peaks: dict[str, float] = {}
+
+        def mark(name: str) -> None:
+            phase_peaks[name] = round(torch.cuda.max_memory_allocated(DEVICE) / 1e9, 2)
+            torch.cuda.reset_peak_memory_stats(DEVICE)
+
+        num_frames = C.seconds_to_num_frames(seconds, p)
+        with self.gen_lock, torch.no_grad():
+            timings["switch_s"] = round(self._use_variant("base"), 3)
+            state = PipelineState()
+            for k, v in (("prompt", prompt), ("height", height), ("width", width), ("num_frames", num_frames),
+                         ("generator", torch.Generator(device="cpu").manual_seed(seed)), ("num_inference_steps", steps),
+                         ("output_type", "pt"), ("attention_kwargs", None), ("latents", None), ("audio_latents", None)):
+                state.set(k, v)
+            t0 = time.time()
+            _, state = MiniMaxH3TextEncoderStep()(pipe, state)   # 文章だけ(視覚塔は通らない)
+            timings["text_encode_s"] = round(time.time() - t0, 3); mark("text_encode")
+            t1 = time.time()
+            for step in (MiniMaxH3NoKeyframeAnchorsStep(), MiniMaxH3PrepareLayoutStep(), MiniMaxH3PrepareLatentsStep(),
+                         P._make_set_timesteps_step()):
+                _, state = step(pipe, state)
+            timings["prepare_s"] = round(time.time() - t1, 3)
+            t2 = time.time(); step_times: list[float] = []
+            denoise = MiniMaxH3DenoiseStep(); orig_loop = denoise.loop_step
+
+            def timed(components, bstate, i, t):
+                ts = time.time(); r = orig_loop(components, bstate, i=i, t=t); step_times.append(time.time() - ts); return r
+
+            denoise.loop_step = timed
+            _, state = denoise(pipe, state)
+            _, state = MiniMaxH3AfterDenoiseStep()(pipe, state)
+            torch.cuda.synchronize(DEVICE)
+            timings["denoise_s"] = round(time.time() - t2, 3); timings["step_times_s"] = [round(x, 3) for x in step_times]
+            lat, alat = state.get("latents"), state.get("audio_latents")
+            mark("denoise")
+            state = None
+        with self.decode_lock, torch.no_grad():
+            t3 = time.time()
+            timings["sol_rebuild_s"] = round(self._ensure_sol_shape(width, height), 3)
+            frames_uint8, audio_np = self._decode(lat, alat)
+            timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
+            del lat, alat
+        t4 = time.time()
+        mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf)
+        timings["mux_s"] = round(time.time() - t4, 3)
+        timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
+                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)
+        logger.info("t2va done: %s", timings)
         return {"mp4_path": str(out), **timings}
 
 
@@ -290,18 +428,19 @@ class FastEngine:
             return round(n / 2**30, 2)
 
         pipe = self.pipe
-        rep = {"transformer_ref": gib(pipe.transformer_ref), "text_encoder": gib(pipe.text_encoder), "vae": gib(pipe.vae),
-               "audio_vae": gib(pipe.audio_vae)}
+        rep = {"transformer_ref": gib(pipe.transformer_ref), "transformer": gib(pipe.transformer), "text_encoder": gib(pipe.text_encoder),
+               "vae": gib(pipe.vae), "audio_vae": gib(pipe.audio_vae), "variant": self._variant}
         # Sol: 参照モデル(退避済みなら 0)と、形ごとの高速実行体(nn.Module ではないので属性を走査)
         dec = self.sol._dec
         rep["sol_ref_model"] = gib(dec.model)
         rep["sol_fast_engines"] = round(sum(_obj_cuda_gib(e) for e in dec._engines.values()), 2)
-        rep["sum_components"] = round(sum(v for k, v in rep.items()), 2)
+        rep["sum_components"] = round(sum(v for k, v in rep.items() if isinstance(v, float)), 2)
         rep.update(allocated=round(torch.cuda.memory_allocated(DEVICE) / 2**30, 2), reserved=round(torch.cuda.memory_reserved(DEVICE) / 2**30, 2))
         return rep
 
     def warmup(self, out_dir: Path | None = None) -> dict:
-        """起動直後に最短クリップを 1 本作って初回コスト(compile の実行・カーネル選択)を払う。本番の最初の 1 本を速くする。"""
+        """起動直後に最短クリップを t2va と ref2va で 1 本ずつ作って初回コスト(compile の実行・カーネル選択)を払う。
+        両系統の pinned マスターもここで出来る。終わると base(t2va)が GPU に残る。"""
         import tempfile
         import wave
 
@@ -317,6 +456,8 @@ class FastEngine:
         t = time.time()
         r = self.generate_ref2va(prompt="A person stays still.", image=img, audio=wav, seconds=self.p.min_seconds, seed=0, out=mp4,
                                  first_frame=endpoint, last_frame=endpoint, mute=True)
+        r2 = self.generate_t2va(prompt="A quiet empty room.", seconds=self.p.min_seconds, seed=0, out=d / "warm-t2va.mp4", mute=True)
+        r["t2va_total_s"] = r2.get("total_s")
         # 暖機用の埋め込み・潜在をキャッシュに残さない(灰色画像は二度と来ない)
         from h3fast import pins, prompt as P
         P._prompt_embeds_cache.clear()
@@ -361,6 +502,19 @@ class _PinnedPark:
             t.data = master.to(DEVICE, non_blocking=True)
         torch.cuda.synchronize(DEVICE)
         self.parked = False
+
+
+def _lora_scale_from_metadata(lora_path: str) -> float:
+    """LoRA ファイルの metadata(alpha / rank)から強度を決める。部品の lora.py は import 時に読んだ H3_TURBO_LORA_SCALE(ref2va 用の
+    0.05)を優先するので、base 用にはそれを一時的に外して解決する。"""
+    from h3fast import lora
+
+    saved = lora.H3_TURBO_LORA_SCALE_RAW
+    lora.H3_TURBO_LORA_SCALE_RAW = ""
+    try:
+        return lora.resolve_turbo_lora_scale(lora.detect_turbo_lora_format(lora_path), lora_path)
+    finally:
+        lora.H3_TURBO_LORA_SCALE_RAW = saved
 
 
 def _obj_cuda_gib(obj, depth: int = 3, seen: set | None = None) -> float:
