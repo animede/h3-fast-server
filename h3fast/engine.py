@@ -31,7 +31,8 @@ class FastEngine:
         self.gen_lock = threading.Lock()      # TE + denoise(GPU の主担当)
         self.decode_lock = threading.Lock()   # Sol デコード(前の本のデコードと次の denoise が重なる)
         self.loaded = False
-        self._ref_masters: list | None = None   # transformer_ref の pinned マスター(末尾固定の符号化時に退避する)
+        self._ref_park: _PinnedPark | None = None   # transformer_ref: 末尾固定の符号化の間だけ退避
+        self._vae_park: _PinnedPark | None = None   # video VAE: 符号化の窓の間だけ GPU に置く
 
     # ------------------------------------------------------------------ 常駐
     def load(self) -> dict:
@@ -85,6 +86,9 @@ class FastEngine:
         self.sol = sol._SolDecodeVAE(pipe.vae.config, DEVICE)
         self.sol._runner = None
         pins._install_last_pin_hook()
+        self._ref_park = _PinnedPark("transformer_ref", pipe.transformer_ref)
+        self._vae_park = _PinnedPark("vae", pipe.vae)
+        self._vae_park.park()   # 符号化の窓でだけ戻す(常駐 −4.85GiB)
         self.pipe = pipe; self.loaded = True
         logger.info("engine ready in %.1fs. %s", time.time() - t0, _gpu())
         torch.cuda.reset_peak_memory_stats(DEVICE)  # 以後の peak_vram_gb は生成のもの(読み込み時の一時ピークを含めない)
@@ -144,9 +148,7 @@ class FastEngine:
             timings["text_encode_s"] = round(time.time() - t_start, 3); mark("text_encode")
             # 参照の符号化(latent cache)、先頭・末尾固定の符号化、音声の固定
             t1 = time.time()
-            state, _ = P._ref2va_encode_references(pipe, state); mark("ref_encode")
-            pins.set_request_first_frame(first_frame, last_frame)
-            self._build_pins_with_room(state); mark("pins_encode")
+            state = self._encode_window(state, first_frame, last_frame); mark("encode_window")
             vl = pins._build_vocal_lock_latents(pipe, references, actual_num_frames); mark("vocal_lock")
             if vl is not None:
                 state.set("audio_latents", vl)
@@ -198,49 +200,34 @@ class FastEngine:
         return {"mp4_path": str(out), **timings}
 
 
-    # ---- 末尾固定の符号化に場所を空ける(production runner._build_pins_with_room の移植) ----
-    def _build_pins_with_room(self, state) -> None:
-        """末尾固定の静止 22 コマ符号化がキャッシュに無いときだけ、transformer_ref を pinned ホストへ退避して符号化する。
-        この符号化は VAE の時間方向処理で一時的に +10GiB 要り(352×640 で実測 27.9 → 38.5GB)、常駐のままだと 32GB 機で OOM。
-        退避は初回のみ D2H コピー(マスター構築)、以後はポインタ差し替え。復帰は ~1s。端点画像ごとに 1 回しか起きない。"""
-        from h3fast import pins
+    # ---- 符号化(video VAE)の窓: 参照・端点がキャッシュに無いときだけ VAE を GPU へ戻し、末尾固定の符号化なら transformer_ref を退避 ----
+    def _encode_window(self, state, first_frame, last_frame):
+        """参照の符号化と先頭・末尾固定の符号化をまとめて行う。video VAE(4.85GiB)は普段 pinned に退避してあり、
+        ここで要るときだけ戻す(参照・端点画像ごとに 1 回)。末尾固定の静止 22 コマ符号化は +10GB 要る
+        (352×640 で 27.9 → 38.5GB、32GB 機で OOM)ので、その間だけ transformer_ref(12.97GiB)も退避する。"""
+        from h3fast import pins, prompt as P
 
-        if not pins._last_pin_needs_encode(state):
-            pins._build_frame0_pin_latents(self.pipe, state)
-            return
+        pins.set_request_first_frame(first_frame, last_frame)
+        need_vae = P._ref_needs_encode(self.pipe, state) or pins._pins_need_encode(state)
+        park_ref = pins._last_pin_needs_encode(state)
         t0 = time.time()
-        self._park_ref()
+        if park_ref:
+            self._ref_park.park()
+        if need_vae:
+            self._vae_park.restore()
         try:
+            state, _ = P._ref2va_encode_references(self.pipe, state)
             pins._build_frame0_pin_latents(self.pipe, state)
         finally:
-            torch.cuda.empty_cache()
-            self._restore_ref()
-        logger.info("last_frame pin: encoded with transformer_ref parked (%.2fs incl. park/restore)", time.time() - t0)
-
-    def _park_ref(self) -> None:
-        import itertools
-
-        module = self.pipe.transformer_ref
-        if self._ref_masters is None:
-            seen: set[int] = set(); pairs = []
-            for t in itertools.chain(module.parameters(), module.buffers()):
-                if id(t) in seen or t.device.type != "cuda":
-                    continue
-                seen.add(id(t))
-                master = t.data.detach().to("cpu", copy=True).pin_memory()
-                pairs.append((t, master)); t.data = master
-            self._ref_masters = pairs
-            logger.info("transformer_ref: pinned masters built (%.2fGiB, %d tensors)",
-                        sum(m.numel() * m.element_size() for _, m in pairs) / 2**30, len(pairs))
-        else:
-            for t, master in self._ref_masters:
-                t.data = master
-        torch.cuda.empty_cache()
-
-    def _restore_ref(self) -> None:
-        for t, master in self._ref_masters:
-            t.data = master.to(DEVICE, non_blocking=True)
-        torch.cuda.synchronize(DEVICE)
+            if need_vae:
+                self._vae_park.park()
+            if park_ref:
+                torch.cuda.empty_cache()
+                self._ref_park.restore()
+        if need_vae:
+            logger.info("encode window: vae restored%s (%.2fs incl. park/restore)", ", transformer_ref parked" if park_ref else "",
+                        time.time() - t0)
+        return state
 
     def mem_report(self) -> dict:
         """常駐の内訳(GiB): 部品ごとの CUDA テンソル合計と、allocator の合計。"""
@@ -287,6 +274,44 @@ class FastEngine:
         pins._PIN_LATENT_CACHE.clear()
         logger.info("warmup done in %.1fs (peaks %s)", time.time() - t, r.get("phase_peaks_gb"))
         return r
+
+
+class _PinnedPark:
+    """モジュールを保持したまま GPU 上の重み実体だけを pinned ホストのマスターへ付け替えて VRAM を空ける(production runner の
+    _pinned_park / _pinned_restore の移植)。初回のみ D2H コピーでマスターを作り、以後は `t.data` のポインタ差し替えだけ。"""
+
+    def __init__(self, name: str, module: torch.nn.Module):
+        self.name, self.module, self.pairs, self.parked = name, module, None, False
+
+    def park(self) -> None:
+        import itertools
+
+        if self.parked:
+            return
+        if self.pairs is None:
+            t0 = time.time(); seen: set[int] = set(); pairs = []
+            for t in itertools.chain(self.module.parameters(), self.module.buffers()):
+                if id(t) in seen or t.device.type != "cuda":
+                    continue
+                seen.add(id(t))
+                master = t.data.detach().to("cpu", copy=True).pin_memory()
+                pairs.append((t, master)); t.data = master
+            self.pairs = pairs
+            logger.info("%s: pinned masters built (%.2fGiB, %d tensors, %.1fs)", self.name,
+                        sum(m.numel() * m.element_size() for _, m in pairs) / 2**30, len(pairs), time.time() - t0)
+        else:
+            for t, master in self.pairs:
+                t.data = master
+        self.parked = True
+        torch.cuda.empty_cache()
+
+    def restore(self) -> None:
+        if not self.parked:
+            return
+        for t, master in self.pairs:
+            t.data = master.to(DEVICE, non_blocking=True)
+        torch.cuda.synchronize(DEVICE)
+        self.parked = False
 
 
 def _obj_cuda_gib(obj, depth: int = 3, seen: set | None = None) -> float:

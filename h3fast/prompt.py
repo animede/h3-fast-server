@@ -311,6 +311,16 @@ def _clear_prompt_embeds_cache(reason: str) -> None:
         _prompt_embeds_cache.clear()
 
 
+def _ref_needs_encode(pipe, state) -> bool:
+    """参照画像の符号化(video VAE)が要るか = latent cache に無いか。音声参照は audio_vae なので数えない。"""
+    refs = state.get("normalized_references")
+    images = [r for r in refs if r.kind == "image"]
+    if not images or any(r.kind not in ("image", "audio") for r in refs):
+        return True
+    entry = _ref_latent_cache_entry
+    return entry is None or entry[0] != _ref_latent_cache_key(pipe, images, pipe.config.reference_image_short_edge)
+
+
 def _ref2va_encode_references(pipe, state):
     """`MiniMaxH3Ref2VAReferenceEncoderStep` の呼び出しラッパー (`H3_REF_LATENT_CACHE` 対応)。
 

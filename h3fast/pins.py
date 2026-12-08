@@ -91,6 +91,18 @@ def _build_frame0_pin_latents(pipe, state) -> None:
         _PIN_LATENT_CACHE.popitem(last=False)
 
 
+def _pins_need_encode(state) -> bool:
+    """先頭・末尾固定のどちらかが符号化(video VAE)を要するか(キャッシュに無いか)。"""
+    import hashlib
+
+    w, h = int(state.get("width")), int(state.get("height"))
+    for attr, kind in (("image", "first"), ("last_image", "last22")):
+        img = getattr(_FRAME0_TL, attr, None)
+        if img is not None and (kind, w, h, hashlib.md5(img.tobytes()).hexdigest(), img.size) not in _PIN_LATENT_CACHE:
+            return True
+    return False
+
+
 def _last_pin_needs_encode(state) -> bool:
     """末尾固定の静止 22 コマ符号化がキャッシュに無いか(この符号化は VAE の時間方向処理で一時的に 7〜9.5GiB 要る)。"""
     import hashlib
