@@ -1,0 +1,167 @@
+"""h3-fast-engine のワークフロー: 参照の切り出し、音声の分割(7.29 秒以内)、チャンクごとの生成(先頭・末尾固定)、結合。
+
+生成そのものは `backends/` のアダプタに任せる(今は diffusers-movie-server の gateway、のちに専用エンジン)。
+realtime-narration-video の orchestrator(development-notes 15.26 / 15.30 / 15.35 / 15.42)から切り出した部分。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import time
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+FPS = 24
+MAX_CLIP_SECONDS = 7.25      # Sol の固定長 52 潜在(7.29s)の内側
+MIN_CLIP_SECONDS = 2.3       # バックエンドの下限(56 コマ)
+PROMPT = ("The person in the reference image speaks naturally to the camera, front-facing or three-quarter view. "
+          "The lips, teeth, and jaw move in sync with the supplied speech audio and rest closed in silence. "
+          "Preserve the exact identity and appearance of the reference. Keep the head and body nearly still. "
+          "Allow only tiny natural blinking and breathing. No hand gestures, nodding, swaying, broad poses, or "
+          "exaggerated facial expressions. Stable camera. Keep the exact background, lighting and clothing of the reference "
+          "image. Medium shot framed exactly like the reference image: head, shoulders and chest visible, same camera "
+          "distance as the reference, the camera does not zoom in or push in.")
+
+
+def crop_to_aspect(src: Path, dst: Path, width: int, height: int) -> Path:
+    """参照画像をキャンバスの縦横比に中央で切り出す(元の解像度のまま)。ref2va は参照の縦横比で構図を再現するので、
+    これが無いと縦長キャンバスで顔が小さくなる(15.26)。"""
+    img = cv2.imread(str(src))
+    h, w = img.shape[:2]
+    ratio = width / height
+    if w / h > ratio:
+        nw, nh = round(h * ratio), h
+    else:
+        nw, nh = w, round(w / ratio)
+    x, y = (w - nw) // 2, (h - nh) // 2
+    cv2.imwrite(str(dst), img[y:y + nh, x:x + nw])
+    return dst
+
+
+def cover_crop(src: Path, dst: Path, width: int, height: int) -> Path:
+    """キャンバス寸法そのものに合わせる(端点画像用)。"""
+    img = cv2.imread(str(src))
+    h, w = img.shape[:2]
+    scale = max(width / w, height / h)
+    img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+    h, w = img.shape[:2]
+    x, y = (w - width) // 2, (h - height) // 2
+    cv2.imwrite(str(dst), img[y:y + height, x:x + width])
+    return dst
+
+
+def to_wav(src: Path, dst: Path, rate: int = 24000) -> Path:
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-ac", "1", "-ar", str(rate), "-c:a", "pcm_s16le", str(dst)], check=True)
+    return dst
+
+
+def split_audio(src: Path, out_dir: Path) -> list[tuple[Path, float]]:
+    """音声を MAX_CLIP_SECONDS 以内のチャンクに分ける。境界は「上限の手前 2 秒の中で最も静かな 20ms」。
+    最後のチャンクが MIN_CLIP_SECONDS 未満なら前へ寄せる。戻り値: [(wav, 秒)]。"""
+    with wave.open(str(src)) as w:
+        rate, n = w.getframerate(), w.getnframes()
+        data = np.frombuffer(w.readframes(n), np.int16)
+    total = n / rate
+    hop = int(rate * 0.02)
+    rms = np.sqrt(np.convolve((data.astype(np.float32) ** 2), np.ones(hop) / hop, mode="same") + 1e-9)
+    cuts = [0]
+    while total - cuts[-1] > MAX_CLIP_SECONDS:
+        lo = int((cuts[-1] + max(MIN_CLIP_SECONDS, MAX_CLIP_SECONDS - 2.0)) * rate)
+        hi = int((cuts[-1] + MAX_CLIP_SECONDS) * rate)
+        cut = lo + int(np.argmin(rms[lo:hi]))
+        cuts.append(cut / rate)
+    cuts.append(total)
+    if len(cuts) > 2 and cuts[-1] - cuts[-2] < MIN_CLIP_SECONDS:
+        cuts.pop(-2)
+    out = []
+    for i, (a, b) in enumerate(zip(cuts, cuts[1:])):
+        seg = data[int(a * rate):int(b * rate)]
+        path = out_dir / f"chunk-{i:03}.wav"
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(seg.tobytes())
+        out.append((path, max(MIN_CLIP_SECONDS, len(seg) / rate)))
+    return out
+
+
+def concat(parts: list[Path], dst: Path) -> Path:
+    lst = dst.with_suffix(".txt")
+    lst.write_text("".join(f"file '{p}'\n" for p in parts))
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(dst)], capture_output=True)
+    if r.returncode:
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c:v", "libx264", "-crf", "16",
+                        "-preset", "veryfast", "-c:a", "aac", str(dst)], check=True)
+    return dst
+
+
+@dataclass
+class ChunkState:
+    index: int
+    seconds: float
+    status: str = "queued"       # queued / generating / done / failed
+    video: str | None = None
+    timings: dict = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass
+class JobState:
+    id: str
+    status: str = "preparing"    # preparing / generating / done / failed
+    chunks: list[ChunkState] = field(default_factory=list)
+    video: str | None = None
+    started_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "status": self.status, "video": self.video, "started_at": self.started_at,
+                "finished_at": self.finished_at, "error": self.error,
+                "chunks": [c.__dict__ for c in self.chunks]}
+
+
+async def run_job(job: JobState, backend, work: Path, *, image: Path, audio: Path, width: int, height: int,
+                  steps: int, seed: int, pin_all: bool, nr: str | None) -> None:
+    """1 本の仕事: 参照と端点を用意 → 音声を分割 → チャンクを順に生成(前の本のデコードと重なるのはバックエンド任せ)→ 結合。"""
+    try:
+        ref = crop_to_aspect(image, work / "reference.png", width, height)
+        endpoint = cover_crop(image, work / "endpoint.png", width, height)
+        wav = to_wav(audio, work / "audio.wav")
+        pieces = split_audio(wav, work)
+        job.chunks = [ChunkState(i, sec) for i, (_, sec) in enumerate(pieces)]
+        job.status = "generating"
+        ref_id, end_id = await backend.upload(ref), await backend.upload(endpoint)
+        last = len(pieces) - 1
+        for i, (cwav, sec) in enumerate(pieces):
+            c = job.chunks[i]
+            c.status = "generating"
+            try:
+                aud_id = await backend.upload(cwav)
+                first = end_id if (pin_all or i == 0) else None
+                tail = end_id if (pin_all or i == last) else None
+                res = await backend.generate_ref2va(prompt=PROMPT, width=width, height=height, seconds=sec, steps=steps,
+                                                    seed=seed + i, ref_id=ref_id, audio_id=aud_id,
+                                                    first_frame_id=first, last_frame_id=tail, video_vf=nr)
+                out = work / f"chunk-{i:03}.mp4"
+                await backend.download(res["video_url"], out)
+                c.video, c.timings, c.status = out.name, res.get("timings", {}), "done"
+            except Exception as exc:  # noqa: BLE001 - 1 本の失敗で全体を止めない
+                c.status, c.error = "failed", str(exc)[:300]
+                logger.warning("chunk %d failed: %s", i, exc)
+        done = [work / c.video for c in job.chunks if c.status == "done"]
+        if not done:
+            raise RuntimeError("全チャンクが失敗しました")
+        concat(done, work / "result.mp4")
+        job.video, job.status = "result.mp4", "done"
+    except Exception as exc:  # noqa: BLE001
+        job.status, job.error = "failed", str(exc)[:500]
+        logger.exception("job %s failed", job.id)
+    finally:
+        job.finished_at = time.time()
+        (work / "job.json").write_text(json.dumps(job.to_dict(), ensure_ascii=False, indent=1))
