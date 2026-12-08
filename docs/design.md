@@ -1,0 +1,72 @@
+# h3-fast-engine 設計(2026-12-08、着手時点)
+
+MiniMax-H3 を「固定の形で全部常駐させ、1 本数秒で返す」ことだけに絞ったエンジン。汎用の
+diffusers-movie-server(モード切替・VRAM 級ごとの分岐を持つ)とは別物で、相互に依存しない。
+根拠となる実測は realtime-narration-video の `docs/h3-speedup-history-2026-12.md` /
+`h3-low-vram-history-2026-12.md` / `h3-techniques-portability-2026-12.md` §6〜§8。
+
+## 決めたこと
+
+| 項目 | 決定 |
+|---|---|
+| 最初の対象 | **32GB Blackwell**(RTX 5090 / PRO 系)。24GB・非 Blackwell は後 |
+| モード | 第 1 段は ref2va(参照画像 + 音声の固定)。第 2 段で fl2va / t2va を同じ常駐で |
+| キャンバス | 352×640 と 640×352(第 1 段は 352×640 のみ)。416×768 は後の候補 |
+| クリップ | 7.29 秒以内(Sol の固定長 52 潜在)。長い音声は分割して先頭・末尾の固定でつなぐ |
+| step | ref2va 3 step(評価 2 回、4 step 用 LoRA 強度 0.8)。t2va は 4 step(専用 LoRA が無い) |
+| 量子化 | transformer_ref: NVFP4(Q/K/V は W4A8)。キャッシュは配布せず初回起動で作る(ライセンス確認後に再検討) |
+| TE | Qwen3-VL 32B bnb-4bit・51 層、LM 層はピン留めホストから窓付きストリーム |
+| デコード | Sol-H3-VAE 高速エンジン、形ごとに起動時に構築、fp32 本体は構築後に CPU へ |
+| 書き出し | ffmpeg(x264 veryfast・CRF 16、hqdn3d を同じ符号化で) |
+
+## 常駐(起動後は動かさない)
+
+TE(窓付きストリーム、残留 ~1GB)/ transformer_ref NVFP4 ~13GB / video VAE エンコーダ + audio VAE(参照・端点・音声の符号化)/
+Sol 実行体(352×640・固定長 52、~7.8GB)。目標ピーク: 26〜27GB(32GB 構成の実測 26.5GB)。
+
+## 生成の 1 本(ref2va)
+
+1. 参照画像をキャンバスの縦横比に切り出し(構図の保証)、埋め込み(プロンプト + 参照)はキャッシュ
+2. 音声を audio VAE で符号化し、条件行として固定(vocal_lock)
+3. 先頭・末尾の潜在を端点画像の符号化で置き換えて固定(端点は符号化結果をキャッシュ。末尾は静止 22 コマの符号化)
+4. デノイズ(評価 2 回)。前の本のデコードと重ねる
+5. Sol でデコード(固定長に詰め、実コマに切り出し)→ ffmpeg へ生のコマを流して書き出し
+
+## 入れる部品と出どころ(移植元: diffusers-movie-server `backends/minimax-h3`)
+
+| 部品 | 移植元 | 備考 |
+|---|---|---|
+| NVFP4 / W4A8 線形層、量子化キャッシュの作成と読み込み | `core/pruned.py`(CKNVFP4Linear / CKW4A8Linear、quantize_kitchen_names、キャッシュ) | 最大の移植。pruned transformer の modeling も同梱(multimodalart 配布のコード) |
+| TE の窓付きストリーム | `core/testream.py` | ほぼそのまま |
+| turbo LoRA の実行時適用と融合(compile 下は新テンソル出力) | `core/runner.py` `_TurboLoRALinear` | |
+| ブロック compile | `core/pruned.py` `compile_transformer_blocks` | |
+| vocal_lock(音声行の固定) | `core/runner.py` `_build_vocal_lock_latents` / `_inflate_vocal_lock_condition_rows` | |
+| 先頭・末尾固定 | `core/runner.py` `_build_frame0_pin_latents` / `_apply_frame0_pin` / `_apply_last_pin` + LoopSchedulerStep フック | |
+| 埋め込みキャッシュ・参照の prefix cache | `core/runner.py` `_prompt_embeds_cache_*` / `_encode_ref2va_prompt_prefix_cached` | |
+| Sol アダプタ | `core/runner.py` `_SolDecodeVAE` | Sol のコードは HF から取得(Apache-2.0) |
+| ffmpeg 書き出し | `core/runner.py` `_mux_mp4_ffmpeg` | |
+
+外すもの: モード切替の段取り、group offload、LOWVRAM の分岐群、LTX / 画像、FBC・各種キャッシュ、hires、バッチ。
+
+## 構成(予定)
+
+```
+h3fast/
+  config.py     プロファイル(32gb-blackwell)と固定値
+  quant.py      NVFP4 / W4A8 線形層、量子化キャッシュ
+  te.py         TE の読み込み・ストリーム・埋め込みキャッシュ
+  lora.py       turbo LoRA の適用・融合・compile
+  pins.py       vocal_lock、先頭・末尾固定
+  sol.py        Sol アダプタ(事前構築、固定長、uint8)
+  engine.py     常駐の組み立てと generate_ref2va
+  mux.py        ffmpeg 書き出し
+  api.py        FastAPI(同期 / ジョブ / チャンク配信)
+  mcp.py        MCP ツール
+scripts/        setup(依存と重みの取得、量子化キャッシュの作成)
+```
+
+## 順序
+
+1. ref2va 最小エンジン(quant / te / lora / pins / sol / engine / mux)で、352×640・7.29 秒クリップの連続生成 4.2s(PRO 6000)を再現
+2. fl2va / t2va を同じ常駐で(5 秒クリップ 4s 級の確認。base の compile を効かせる)
+3. ワークフロー(分割・固定・結合)→ API → MCP → setup → README(日英)
