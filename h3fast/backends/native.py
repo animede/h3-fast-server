@@ -1,0 +1,54 @@
+"""生成バックエンド(本命): 同じプロセスに常駐させた FastEngine を呼ぶ。gateway 版と同じ口(upload / generate_ref2va / download)。
+upload は端点・参照・音声をローカルに置くだけ。生成はスレッドで回す(gen_lock / decode_lock で前の本のデコードと重なる)。"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import uuid
+from pathlib import Path
+
+from PIL import Image
+
+from h3fast import config as C
+from h3fast.engine import FastEngine
+
+logger = logging.getLogger(__name__)
+
+
+class NativeBackend:
+    def __init__(self, profile: str | None = None, data_dir: Path | None = None):
+        self.profile = C.PROFILES[profile or os.getenv("H3FAST_PROFILE", "32gb-blackwell")]
+        self.engine = FastEngine(self.profile)
+        self.assets = (data_dir or Path(os.getenv("H3FAST_DATA_DIR", "data"))) / "_assets"
+        self.assets.mkdir(parents=True, exist_ok=True)
+        self._paths: dict[str, Path] = {}
+
+    def load(self) -> dict:
+        return self.engine.load()
+
+    async def upload(self, path: Path) -> str:
+        aid = uuid.uuid4().hex
+        dst = self.assets / f"{aid}{path.suffix}"
+        shutil.copyfile(path, dst)
+        self._paths[aid] = dst
+        return aid
+
+    async def generate_ref2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int, seed: int,
+                              ref_id: str, audio_id: str, first_frame_id: str | None, last_frame_id: str | None,
+                              video_vf: str | None) -> dict:
+        if (width, height) != (self.profile.width, self.profile.height):
+            raise RuntimeError(f"このプロファイルは {self.profile.width}x{self.profile.height} 固定です({width}x{height} は不可)")
+        out = self.assets / f"out-{uuid.uuid4().hex}.mp4"
+        first = Image.open(self._paths[first_frame_id]) if first_frame_id else None
+        last = Image.open(self._paths[last_frame_id]) if last_frame_id else None
+        res = await asyncio.to_thread(
+            self.engine.generate_ref2va, prompt=prompt, image=self._paths[ref_id], audio=self._paths[audio_id],
+            seconds=seconds, seed=seed, out=out, first_frame=first, last_frame=last, steps=steps, video_vf=video_vf)
+        keys = {"denoise_s": "denoise_time_s", "decode_s": "decode_time_s", "mux_s": "mux_time_s", "total_s": "total_elapsed_s",
+                "peak_vram_gb": "peak_vram_gb", "num_frames": "num_frames", "text_encode_s": "text_encode_s", "prepare_s": "prepare_s"}
+        return {"video_url": str(out), "timings": {v: res.get(k) for k, v in keys.items()}}
+
+    async def download(self, url: str, target: Path) -> None:
+        shutil.move(url, target)

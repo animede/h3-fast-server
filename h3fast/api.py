@@ -13,7 +13,6 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 
 from h3fast import workflow
-from h3fast.backends.gateway import GatewayBackend
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,8 +23,25 @@ TTS_SPEAKER = int(os.getenv("TTS_SPEAKER_ID", "888753760"))
 CANVASES = {"352x640": (352, 640), "640x352": (640, 352), "416x768": (416, 768)}
 
 app = FastAPI(title="h3-fast-engine demo")
-backend = GatewayBackend()
+BACKEND_KIND = os.getenv("H3FAST_BACKEND", "native")  # native = 同プロセスの常駐エンジン / gateway = diffusers-movie-server 経由(暫定)
+if BACKEND_KIND == "native":
+    from h3fast.backends.native import NativeBackend
+
+    backend = NativeBackend(data_dir=DATA)
+else:
+    from h3fast.backends.gateway import GatewayBackend
+
+    backend = GatewayBackend()
 jobs: dict[str, workflow.JobState] = {}
+
+
+@app.on_event("startup")
+async def _startup():
+    if BACKEND_KIND == "native":
+        info = await asyncio.to_thread(backend.load)
+        logging.getLogger(__name__).info("native engine loaded: %s", info)
+        if os.getenv("H3FAST_WARMUP", "1") == "1":
+            await asyncio.to_thread(backend.engine.warmup)
 
 
 async def synthesize(text: str, out: Path) -> Path:
@@ -67,6 +83,13 @@ async def create_job(image: UploadFile = File(...), audio: UploadFile | None = F
     asyncio.create_task(workflow.run_job(job, backend, work, image=img, audio=aud, width=w, height=h, steps=steps, seed=seed,
                                          pin_all=pin_all, nr="hqdn3d=0:0:4:4" if nr else None))
     return job.to_dict()
+
+
+@app.get("/api/debug/mem")
+async def debug_mem():
+    if BACKEND_KIND != "native":
+        raise HTTPException(400, "native backend only")
+    return backend.engine.mem_report()
 
 
 @app.get("/api/jobs/{job_id}")

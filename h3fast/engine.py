@@ -31,6 +31,7 @@ class FastEngine:
         self.gen_lock = threading.Lock()      # TE + denoise(GPU の主担当)
         self.decode_lock = threading.Lock()   # Sol デコード(前の本のデコードと次の denoise が重なる)
         self.loaded = False
+        self._ref_masters: list | None = None   # transformer_ref の pinned マスター(末尾固定の符号化時に退避する)
 
     # ------------------------------------------------------------------ 常駐
     def load(self) -> dict:
@@ -110,6 +111,12 @@ class FastEngine:
         p, pipe = self.p, self.pipe
         steps = steps or p.steps
         t_start = time.time(); timings: dict = {}
+        phase_peaks: dict[str, float] = {}
+
+        def mark(name: str) -> None:
+            phase_peaks[name] = round(torch.cuda.max_memory_allocated(DEVICE) / 1e9, 2)
+            torch.cuda.reset_peak_memory_stats(DEVICE)
+
         references = [MiniMaxH3ImageReference.from_file(str(image)), MiniMaxH3AudioReference.from_file(str(audio))]
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock:
@@ -134,13 +141,13 @@ class FastEngine:
                 prompt_embeds, text_token_tags = enc
                 P._prompt_embeds_cache_put(key, prompt_embeds, text_token_tags)
             state.set("prompt_embeds", prompt_embeds); state.set("text_token_tags", text_token_tags)
-            timings["text_encode_s"] = round(time.time() - t_start, 3)
+            timings["text_encode_s"] = round(time.time() - t_start, 3); mark("text_encode")
             # 参照の符号化(latent cache)、先頭・末尾固定の符号化、音声の固定
             t1 = time.time()
-            state, _ = P._ref2va_encode_references(pipe, state)
+            state, _ = P._ref2va_encode_references(pipe, state); mark("ref_encode")
             pins.set_request_first_frame(first_frame, last_frame)
-            pins._build_frame0_pin_latents(pipe, state)
-            vl = pins._build_vocal_lock_latents(pipe, references, actual_num_frames)
+            self._build_pins_with_room(state); mark("pins_encode")
+            vl = pins._build_vocal_lock_latents(pipe, references, actual_num_frames); mark("vocal_lock")
             if vl is not None:
                 state.set("audio_latents", vl)
             _, state = MiniMaxH3Ref2VAPrepareLayoutStep()(pipe, state)
@@ -168,7 +175,7 @@ class FastEngine:
             torch.cuda.synchronize(DEVICE)
             timings["denoise_s"] = round(time.time() - t2, 3); timings["step_times_s"] = [round(x, 3) for x in step_times]
             lat, alat = state.get("latents"), state.get("audio_latents")
-            peak = torch.cuda.max_memory_allocated() / 1e9
+            mark("denoise")
             state = None
         # デコード(別ロック: 次の本の denoise と重なる)と書き出し
         with self.decode_lock, torch.no_grad():
@@ -180,14 +187,125 @@ class FastEngine:
             a_std = torch.tensor(pipe.audio_vae.config.latents_std, device=DEVICE).view(1, -1, 1)
             audio = pipe.audio_vae.decode(alat * a_std + a_mean, return_dict=False)[0].float().permute(1, 0, 2)
             audio_np = audio[0].cpu().numpy()
-            timings["decode_s"] = round(time.time() - t3, 3)
+            timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
             del lat, alat
         t4 = time.time()
         mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf)
         timings["mux_s"] = round(time.time() - t4, 3)
-        timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]), peak_vram_gb=round(peak, 2))
+        timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
+                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)
         logger.info("ref2va done: %s", timings)
         return {"mp4_path": str(out), **timings}
+
+
+    # ---- 末尾固定の符号化に場所を空ける(production runner._build_pins_with_room の移植) ----
+    def _build_pins_with_room(self, state) -> None:
+        """末尾固定の静止 22 コマ符号化がキャッシュに無いときだけ、transformer_ref を pinned ホストへ退避して符号化する。
+        この符号化は VAE の時間方向処理で一時的に +10GiB 要り(352×640 で実測 27.9 → 38.5GB)、常駐のままだと 32GB 機で OOM。
+        退避は初回のみ D2H コピー(マスター構築)、以後はポインタ差し替え。復帰は ~1s。端点画像ごとに 1 回しか起きない。"""
+        from h3fast import pins
+
+        if not pins._last_pin_needs_encode(state):
+            pins._build_frame0_pin_latents(self.pipe, state)
+            return
+        t0 = time.time()
+        self._park_ref()
+        try:
+            pins._build_frame0_pin_latents(self.pipe, state)
+        finally:
+            torch.cuda.empty_cache()
+            self._restore_ref()
+        logger.info("last_frame pin: encoded with transformer_ref parked (%.2fs incl. park/restore)", time.time() - t0)
+
+    def _park_ref(self) -> None:
+        import itertools
+
+        module = self.pipe.transformer_ref
+        if self._ref_masters is None:
+            seen: set[int] = set(); pairs = []
+            for t in itertools.chain(module.parameters(), module.buffers()):
+                if id(t) in seen or t.device.type != "cuda":
+                    continue
+                seen.add(id(t))
+                master = t.data.detach().to("cpu", copy=True).pin_memory()
+                pairs.append((t, master)); t.data = master
+            self._ref_masters = pairs
+            logger.info("transformer_ref: pinned masters built (%.2fGiB, %d tensors)",
+                        sum(m.numel() * m.element_size() for _, m in pairs) / 2**30, len(pairs))
+        else:
+            for t, master in self._ref_masters:
+                t.data = master
+        torch.cuda.empty_cache()
+
+    def _restore_ref(self) -> None:
+        for t, master in self._ref_masters:
+            t.data = master.to(DEVICE, non_blocking=True)
+        torch.cuda.synchronize(DEVICE)
+
+    def mem_report(self) -> dict:
+        """常駐の内訳(GiB): 部品ごとの CUDA テンソル合計と、allocator の合計。"""
+        import itertools
+
+        def gib(mod) -> float:
+            seen: set[int] = set(); n = 0
+            for t in itertools.chain(mod.parameters(), mod.buffers()):
+                if id(t) not in seen and t.device.type == "cuda":
+                    seen.add(id(t)); n += t.numel() * t.element_size()
+            return round(n / 2**30, 2)
+
+        pipe = self.pipe
+        rep = {"transformer_ref": gib(pipe.transformer_ref), "text_encoder": gib(pipe.text_encoder), "vae": gib(pipe.vae),
+               "audio_vae": gib(pipe.audio_vae)}
+        # Sol: 参照モデル(退避済みなら 0)と、形ごとの高速実行体(nn.Module ではないので属性を走査)
+        dec = self.sol._dec
+        rep["sol_ref_model"] = gib(dec.model)
+        rep["sol_fast_engines"] = round(sum(_obj_cuda_gib(e) for e in dec._engines.values()), 2)
+        rep["sum_components"] = round(sum(v for k, v in rep.items()), 2)
+        rep.update(allocated=round(torch.cuda.memory_allocated(DEVICE) / 2**30, 2), reserved=round(torch.cuda.memory_reserved(DEVICE) / 2**30, 2))
+        return rep
+
+    def warmup(self, out_dir: Path | None = None) -> dict:
+        """起動直後に最短クリップを 1 本作って初回コスト(compile の実行・カーネル選択)を払う。本番の最初の 1 本を速くする。"""
+        import tempfile
+        import wave
+
+        import numpy as np
+
+        d = Path(out_dir or tempfile.mkdtemp(prefix="h3fast-warm-"))
+        img = d / "gray.png"; wav = d / "silence.wav"; mp4 = d / "warm.mp4"
+        Image.fromarray(np.full((self.p.height, self.p.width, 3), 128, dtype=np.uint8)).save(img)
+        with wave.open(str(wav), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+            w.writeframes(np.zeros(int(16000 * self.p.min_seconds), dtype=np.int16).tobytes())
+        endpoint = Image.open(img)
+        t = time.time()
+        r = self.generate_ref2va(prompt="A person stays still.", image=img, audio=wav, seconds=self.p.min_seconds, seed=0, out=mp4,
+                                 first_frame=endpoint, last_frame=endpoint, mute=True)
+        # 暖機用の埋め込み・潜在をキャッシュに残さない(灰色画像は二度と来ない)
+        from h3fast import pins, prompt as P
+        P._prompt_embeds_cache.clear()
+        pins._PIN_LATENT_CACHE.clear()
+        logger.info("warmup done in %.1fs (peaks %s)", time.time() - t, r.get("phase_peaks_gb"))
+        return r
+
+
+def _obj_cuda_gib(obj, depth: int = 3, seen: set | None = None) -> float:
+    """任意のオブジェクトが(属性・list・dict 経由で)握っている CUDA テンソルの合計 GiB。"""
+    seen = set() if seen is None else seen
+    if depth < 0 or id(obj) in seen:
+        return 0.0
+    seen.add(id(obj))
+    if isinstance(obj, torch.Tensor):
+        return obj.numel() * obj.element_size() / 2**30 if obj.device.type == "cuda" else 0.0
+    if isinstance(obj, torch.nn.Module):
+        return sum(_obj_cuda_gib(t, 0, seen) for t in list(obj.parameters()) + list(obj.buffers()))
+    if isinstance(obj, dict):
+        return sum(_obj_cuda_gib(v, depth - 1, seen) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_obj_cuda_gib(v, depth - 1, seen) for v in obj)
+    if hasattr(obj, "__dict__"):
+        return sum(_obj_cuda_gib(v, depth - 1, seen) for v in vars(obj).values())
+    return 0.0
 
 
 def _gpu() -> dict:

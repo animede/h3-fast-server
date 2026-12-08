@@ -13,8 +13,8 @@ import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import cv2
 import numpy as np
+from PIL import Image
 
 logger = logging.getLogger(__name__)
 
@@ -33,27 +33,27 @@ PROMPT = ("The person in the reference image speaks naturally to the camera, fro
 def crop_to_aspect(src: Path, dst: Path, width: int, height: int) -> Path:
     """参照画像をキャンバスの縦横比に中央で切り出す(元の解像度のまま)。ref2va は参照の縦横比で構図を再現するので、
     これが無いと縦長キャンバスで顔が小さくなる(15.26)。"""
-    img = cv2.imread(str(src))
-    h, w = img.shape[:2]
+    img = Image.open(src).convert("RGB")
+    w, h = img.size
     ratio = width / height
     if w / h > ratio:
         nw, nh = round(h * ratio), h
     else:
         nw, nh = w, round(w / ratio)
     x, y = (w - nw) // 2, (h - nh) // 2
-    cv2.imwrite(str(dst), img[y:y + nh, x:x + nw])
+    img.crop((x, y, x + nw, y + nh)).save(dst)
     return dst
 
 
 def cover_crop(src: Path, dst: Path, width: int, height: int) -> Path:
     """キャンバス寸法そのものに合わせる(端点画像用)。"""
-    img = cv2.imread(str(src))
-    h, w = img.shape[:2]
+    img = Image.open(src).convert("RGB")
+    w, h = img.size
     scale = max(width / w, height / h)
-    img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
-    h, w = img.shape[:2]
+    img = img.resize((round(w * scale), round(h * scale)), Image.LANCZOS)
+    w, h = img.size
     x, y = (w - width) // 2, (h - height) // 2
-    cv2.imwrite(str(dst), img[y:y + height, x:x + width])
+    img.crop((x, y, x + width, y + height)).save(dst)
     return dst
 
 
