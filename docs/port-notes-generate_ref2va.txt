@@ -1,0 +1,1005 @@
+    def generate_ref2va(
+        self,
+        prompt: str,
+        references: list,
+        height: int | None = None,
+        width: int | None = None,
+        seconds: float | None = None,
+        num_inference_steps: int = 30,
+        seed: int | None = None,
+        progress: ProgressState | None = None,
+        cache: str | None = None,
+        cache_threshold: float | None = None,
+        attn: str | None = None,
+        turbo: bool | None = None,
+        # 出力 mp4 に音声ストリームを入れない (生成そのものは止まらない --
+        # `_mux_mp4` の docstring 参照)。
+        mute: bool = False,
+        still: bool = False,
+        still_frames: int = 22,
+        # Per-request override of `reference_image_short_edge` (see
+        # H3_REF_IMAGE_SHORT_EDGE's module-level comment for the "why"). `None` (default)
+        # means "use whatever this process's H3_REF_IMAGE_SHORT_EDGE env var resolved to"
+        # -- byte-for-byte identical to this parameter not existing at all. Validated and
+        # applied just before the setup step below (see that call site's comment).
+        reference_image_short_edge: int | None = None,
+        # Per-request override of the module-level `H3_VOCAL_LOCK` env-var default.
+        # `None` (default) means "use whatever this process's H3_VOCAL_LOCK env var
+        # resolved to" -- byte-for-byte identical to this parameter not existing at all.
+        # `True`/`False` take precedence over the env var for this one request. Resolved
+        # once, right below, into a local `vocal_lock_effective` that every one of the
+        # (former) `H3_VOCAL_LOCK` guard sites in this method now reads instead of the
+        # module-level constant directly (the constant itself is untouched and still
+        # backs the env-var default via this resolution).
+        vocal_lock: bool | None = None,
+        # H3_DECODE_STREAM / H3_DECODE_DEVICE 用: denoise 完了直後 (decode 開始前) に1回だけ
+        # 呼ばれるコールバック。app が生成ロックの解放に使う。`decode_deferred_active()` が
+        # False のとき (既定) は一切呼ばれない。
+        on_denoise_done=None,
+    ) -> dict:
+        """
+        Runs ref2va: joint video+audio generation conditioned on an ordered list of
+        `MiniMaxH3ImageReference` / `MiniMaxH3VideoReference` / `MiniMaxH3AudioReference`
+        instances (up to 9/3/3, 12 total).
+
+        `still=True` は参照付き静止画モード (ref2i): `seconds` を無視して `still_frames`
+        (STILL_FRAME_CHOICES) の超短尺を生成し、中央フレームを PNG に書き出す。
+        キャラクター参照から場面ごとの一貫した静止画を作る用途
+        (2026-08-07 のスパイク `scripts/probe_ref2va_short.py` で品質成立を実証済み。
+        README「スパイク: Ref2VA×超短尺」参照)。generate() の still と同じ3点セット
+        (setup step の間だけの尺ゲート緩和・VAE 小クリップ修正・既存の decode 例外
+        クリーンアップ) で動く。
+
+        `seconds=None` is only valid when `references` carries exactly one audio-bearing
+        reference (a lone audio reference, or a video reference with a soundtrack) -- the
+        generated duration is then that reference's own, per
+        `MiniMaxH3Ref2VASetupStep.__call__`. `height`/`width` default to MiniMax-H3's own
+        16:9 canvas when left out (references never bind the target geometry -- each is
+        prepared at its own resolution, see references.py's module docstring).
+
+        Mirrors `generate()`'s structure closely (same FBC instrumentation, same
+        bnb-4bit-mode decode-window transformer drop/reload pattern), but against
+        `self._pipe_ref` / `transformer_ref` and the ref2va block set. Does not support
+        `upscale` (hires-fix) -- out of scope for this task, and `_upscale_block_state_2x`
+        assumes t2va's `num_condition_video_rows == 0`, which is never true here (a
+        reference always adds condition rows).
+
+        `cache`/`cache_threshold`/`attn`/`turbo`: same instant-apply overrides as
+        `generate()` (see core/settings.py), applied to `transformer_ref` instead of
+        `transformer`. `upscale` is not a parameter here at all (see above), so there is
+        no upscale-vs-turbo interaction to validate on this path.
+
+        `vocal_lock`: per-request override of the module-level `H3_VOCAL_LOCK` env-var
+        default (`None` = use the env var, unchanged behavior). See that constant's
+        module comment and `_build_vocal_lock_latents()`'s docstring for what it does.
+
+        Returns a dict with mp4_path, frame counts, timing and VRAM/RAM stats, in the
+        same shape `generate()` returns (plus `references_summary`).
+
+        PR #14355 (f37ab93) migration note: `self._pipe_ref` is now just an alias for
+        `self._pipe` (see `_ensure_pipe_ref_shell`'s docstring) -- there is only ONE
+        ModularPipeline shell, whose `_component_specs` already carries `transformer_ref`
+        alongside `transformer`. `MiniMaxH3Ref2VACoreDenoiseStep`'s own block order
+        (modular_blocks_minimax_h3.py) is `prepare_layout, prepare_condition_latents,
+        prepare_latents, prepare_latents_ref2va, set_timesteps, denoise, after_denoise` --
+        this method follows that order exactly (see `generate()`'s own fl2va comment on
+        why `MiniMaxH3PrepareConditionLatentsStep` must run *before*
+        `MiniMaxH3PrepareLatentsStep`, and `MiniMaxH3Ref2VAPrepareLatentsStep` after: the
+        draw order is part of what the request's generator reproduces).
+        `MiniMaxH3AfterDenoiseStep` (unpatchify) is inserted right before decode, same as
+        `generate()`'s own t2va/fl2va path.
+        """
+        import core.settings as settings
+
+        instant = settings.resolve_instant_settings(cache, cache_threshold, attn, turbo)
+
+        from diffusers.modular_pipelines.minimax_h3.before_denoise import (
+            MiniMaxH3PrepareConditionLatentsStep,
+            MiniMaxH3PrepareLatentsStep,
+            MiniMaxH3Ref2VAPrepareLatentsStep,
+            MiniMaxH3Ref2VAPrepareLayoutStep,
+            MiniMaxH3SetTimestepsStep,
+        )
+        from diffusers.modular_pipelines.minimax_h3.before_encoder import MiniMaxH3Ref2VASetupStep
+        from diffusers.modular_pipelines.minimax_h3.decoders import (
+            MiniMaxH3AfterDenoiseStep,
+            MiniMaxH3AudioDecodeStep,
+            MiniMaxH3VideoDecodeStep,
+        )
+        from diffusers.modular_pipelines.minimax_h3.denoise import MiniMaxH3Ref2VADenoiseStep
+        from diffusers.modular_pipelines.minimax_h3.encoders import MiniMaxH3Ref2VAReferenceEncoderStep
+        from diffusers.modular_pipelines.modular_pipeline import PipelineState
+
+        _tl("gen_entry")
+        t_start = time.time()
+        # H3_PHASE_TIMING (2026-08-27 encode-phase profiling task, see `_PhaseTimer`'s
+        # own docstring): one timer per request, marked at every named checkpoint
+        # between here and the start of denoise. No-op (single flag check per `.mark()`
+        # call) when `H3_PHASE_TIMING=0` (default).
+        _pt = _PhaseTimer("generate_ref2va")
+        ref_latent_cache_status = None  # H3_REF_LATENT_CACHE: None(OFF)/hit/miss/bypass
+        # Per-request override of `H3_VOCAL_LOCK` (see this parameter's own docstring
+        # paragraph above). `None` -> fall back to the module-level env-var default,
+        # byte-for-byte identical to today's always-env-var behavior. Every
+        # `H3_VOCAL_LOCK`-gated branch below reads this local instead of the module
+        # constant directly.
+        vocal_lock_effective = H3_VOCAL_LOCK if vocal_lock is None else vocal_lock
+        if not references:
+            raise ValueError("ref2va needs at least one reference; use generate() for text-only requests.")
+        # TE 外部常駐 (H3_TE_DEVICE) の TE用GPUが 24GB 未満なら ref2va は動かない:
+        # 2048px 短辺の参照を vision tower に通す活性化が入らず OOM することを実測済み
+        # (20GB カードで 19.25GB 使用中に 204MB 不足、`H3_TE_DEVICE` のコメント参照)。
+        # 「動くはず」で走らせて OOM させるより、理由を添えて明確に拒否する。
+        if self._te_external and not self._te_external_usable_for("ref2va"):
+            raise ValueError(
+                f"ref2va は H3_TE_DEVICE={H3_TE_DEVICE!r} との併用ができません: "
+                "参照画像を vision tower に通す活性化のぶん、TE用GPU に空き "
+                f"{self._TE_EXTERNAL_MIN_FREE_GB_REF2VA_PROJ if H3_TE_PROJ else self._TE_EXTERNAL_MIN_FREE_GB_REF2VA_32B:.1f}GB "
+                f"以上が必要です ({'投影TE(4B)' if H3_TE_PROJ else '32B TE'} 使用時の実測値。"
+                "同じGPUを他のプロセスと共有している場合はそちらの使用分も空きを減らします)。"
+                "そのGPUを空けるか、H3_TE_DEVICE を外して起動してください"
+                "(t2va/fl2va/t2i は併用可能)。"
+            )
+        # PR #14355 後: `packing_ref2va.reference_kind(index, entry)` は削除され、
+        # `kind`/`has_audio` は各 MiniMaxH3*Reference インスタンス自身の属性になった
+        # (references.py -- `MiniMaxH3ImageReference.kind`/`has_audio` はクラス属性、
+        # `MiniMaxH3VideoReference.has_audio` はプロパティ)。
+        kinds = [entry.kind for entry in references]
+        if set(kinds) == {"audio"}:
+            raise ValueError(
+                "An audio reference has to be paired with at least one image or video reference and cannot be "
+                "used on its own."
+            )
+        if still:
+            if still_frames not in STILL_FRAME_CHOICES:
+                raise ValueError(f"still_frames must be one of {STILL_FRAME_CHOICES}, got {still_frames}")
+            if still_frames == 5 and not H3_VAE_SMALLCLIP_FIX:
+                raise ValueError(
+                    "still_frames=5 には H3_VAE_SMALLCLIP_FIX=1 (既定) が必要です "
+                    "(潜在2フレームのデコードは上流のチャンク境界バグで落ちるため)。"
+                )
+            # 音声参照からの尺自動導出 (seconds=None) と静止画の固定超短尺は両立しない --
+            # 静止画では常に still_frames が尺を決める。
+            num_frames = still_frames
+        elif seconds is not None:
+            num_frames = seconds_to_num_frames(seconds)
+        else:
+            # PR #14355 後: `num_frames` は `MiniMaxH3Ref2VASetupStep` の必須入力になり
+            # (before_encoder.py, `InputParam(name="num_frames", required=True)`)、
+            # 音声参照の長さからの尺自動導出は setup step 内ではもう行われない --
+            # そのブロックの `num_frames` docstring 自身が「音声参照と同じ尺にするには
+            # `round(samples / sample_rate * 24)` を渡せ」と明記している。旧実装の
+            # `seconds=None` 挙動 (音声を持つ参照がちょうど1本なら、その音声長を尺にする)
+            # はこの runner 側で肩代わりする。
+            num_frames = _num_frames_from_audio_reference(references, FPS)
+
+        with self._load_lock:
+            # Free `transformer` (t2va's, if resident) now, but do NOT load
+            # `transformer_ref` yet -- unlike generate()'s t2va entry, ref2va's own
+            # reference-encoder step (below) needs `vae`/`audio_vae` on GPU *before*
+            # transformer_ref is loaded: transformer_ref(66.3) + TE-nf4(21.0) + vae
+            # pair(11.0) already exceeds this card's ~95.6GB (identical three-way
+            # conflict to fl2va's own keyframe-encode-vs-transformer-load ordering, see
+            # generate()'s comment on it -- reproduced here on the very first ref2va
+            # request tried during this task: transformer_ref loaded eagerly at this
+            # point OOM'd 8s into `vae._encode_clip()` with "Tried to allocate 98.00
+            # MiB" at 93GB already in use). `transformer_ref` is loaded further down,
+            # after the reference encoder step and (in bnb-4bit mode) after the vae
+            # pair is parked back on CPU -- the same ordering `generate()` uses for
+            # fl2va's keyframe step vs. transformer, just against the ref2va pair.
+            #
+            # int8 both-resident mode (`H3_TRANSFORMER_BOTH_RESIDENT`): this is a no-op
+            # (see `_free_other_variant_transformer`'s docstring) -- `transformer` stays
+            # resident (~34GB) through the reference-encode step below too. Even so, the
+            # VAE-pair headroom conflict this comment describes still applies with BOTH
+            # transformers resident: transformer(34) + transformer_ref(34, if resident
+            # from steady state) + TE-nf4(21) + vae pair(11) = ~100GB, over this card's
+            # ~95.6GB. See the `H3_TRANSFORMER_BOTH_RESIDENT` branch just below, which
+            # frees only `transformer` (t2va's, the variant NOT being served by this
+            # request) for this step instead of `transformer_ref` -- keeping ref2va's own
+            # transformer_ref resident across the whole request (and across repeated
+            # ref2va requests), which is the actual switch-elimination this mode exists
+            # for. `transformer` is reloaded later, in the decode section below (see its
+            # comment there for why the reload is deferred that far rather than done
+            # right after the reference-encode step).
+            if H3_TRANSFORMER_BOTH_RESIDENT:
+                self._free_transformer()
+            else:
+                self._free_other_variant_transformer("ref2va")
+                # Also free transformer_ref itself unconditionally, even though this is
+                # the ref2va variant's *own* transformer: unlike the very first ref2va
+                # request (where it is never loaded yet), a *second* (or later) ref2va
+                # request in a row finds it already GPU-resident -- `_ensure_transformer_ref`
+                # at the end of the *previous* request's decode section restores the
+                # transformer_ref+TE-nf4 steady state between requests, the same way
+                # `generate()`'s own `transformer` stays resident between t2va requests.
+                # Reproduced during this task's own verification: a second ref2va
+                # request's `_vae_to_gpu()` (below, via the reference encoder step)
+                # logged `allocated_gb: 98.81` (transformer_ref 66.3 + TE 21-ish + vae
+                # pair 11.0 all at once) and OOM'd on the first VAE conv. It is reloaded
+                # fresh, later, after the reference encoder step -- same as the first-
+                # request path. No-op (cheap) when it was not resident.
+                if _keep_ref2va_active() and self._transformer_ref_loaded:
+                    # H3_KEEP_REF2VA=1: 常駐のため解放をスキップ (上のコメントの OOM は
+                    # 「TE + transformer_ref + VAE pair が同時に載る」収支が 96GB 超になる
+                    # bf16/int8-both-resident 構成の話で、pruned の 21.6GB 常駐では成立しない)。
+                    logger.info("ref2va: transformer_ref is resident (H3_KEEP_REF2VA=1) -- skip free/reload")
+                else:
+                    self._free_transformer_ref()
+            self._ensure_vaes(progress)
+            self._load_text_encoder(progress)
+            # H3_LOWVRAM bug found and fixed by this task's own verification: syncing
+            # shared components (text_encoder among them) onto `self._pipe_ref` must
+            # happen AFTER `_load_text_encoder` above, not before. `_sync_shared_
+            # components_to_ref()` copies whatever `self._pipe.text_encoder` *currently*
+            # is at the moment it runs (`ModularPipeline.components` is a live
+            # attribute read, not a promise) -- in every non-lowvram mode this was
+            # always safe because TE is already resident (permanently, or reloaded from
+            # a previous request's steady state) by the time `generate_ref2va()` is
+            # entered, so syncing before vs. after `_load_text_encoder` made no
+            # observable difference. H3_LOWVRAM never preloads TE (see H3_LOWVRAM's
+            # module comment), so the old ordering synced `self._pipe.text_encoder ==
+            # None` onto `self._pipe_ref`, and the freshly loaded TE a few lines below
+            # was never propagated -- reproduced as `AttributeError: 'NoneType' object
+            # has no attribute 'config'` inside `MiniMaxH3Ref2VATextEncoderStep.
+            # encode_prompt` (`components.text_encoder.config...`) on this task's first
+            # ref2va-under-lowvram attempt. Calling this again on every request is
+            # cheap and always safe (plain attribute re-assignment of already-loaded
+            # modules, see the field comment on `_pipe_ref` in `__init__`).
+            self._sync_shared_components_to_ref()
+        _pt.mark("entry_lock(free_transformer+ensure_vaes+load_te+sync)")
+
+        # Reset peak stats after loading so the reported peak reflects this generation's
+        # encode+denoise+decode, not the (much larger, one-time) model loading peak.
+        torch.cuda.reset_peak_memory_stats()
+        # Must run before this request's `MiniMaxH3SetTimestepsStep` call (further down,
+        # inside the mode-specific branches below) -- see `generate()`'s matching call
+        # site and `_apply_turbo_video_shift`'s own docstring.
+        self._apply_turbo_video_shift(instant["turbo"], is_ref=True)
+
+        pipe = self._pipe_ref
+
+        state = PipelineState()
+        state.set("prompt", prompt)
+        state.set("references", references)
+        state.set("height", height)
+        state.set("width", width)
+        state.set("num_frames", num_frames)
+        state.set("generator", torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None)
+        if H3_HYPERFLOW and num_inference_steps != 8:
+            logger.info(
+                "H3_HYPERFLOW: num_inference_steps %s -> 8 (step数とσグリッドは重みに焼き込み)",
+                num_inference_steps,
+            )
+            num_inference_steps = 8
+        state.set("num_inference_steps", num_inference_steps)
+        state.set("output_type", "pt")
+        state.set("attention_kwargs", None)
+        state.set("latents", None)
+        state.set("audio_latents", None)
+
+        # Per-request `reference_image_short_edge` override (see
+        # `_resolve_ref_image_short_edge`'s docstring). Read by the setup step called
+        # right below via `MiniMaxH3Ref2VASetupStep.__call__` ->
+        # `before_encoder.py:490`, so it must be set on the shared pipe config *before*
+        # that call, every request (not just when it differs from the current value --
+        # unlike `_ensure_pipe_shell`'s one-time env-var setup, a later request with no
+        # override must not silently keep an earlier request's explicit value, so this
+        # always re-asserts the resolved value rather than skipping when unchanged).
+        # Cache-safety note: ref2va's own prefix cache is keyed off the actual resized
+        # reference pixels/shape (see H3_REF_PREFIX_CACHE's module comment), which
+        # already differ whenever this value differs -- so there is no risk of one
+        # request's cached prefix leaking into a request that asked for a different
+        # short edge; a changed short edge is just a cache miss like any other input change.
+        resolved_short_edge = _resolve_ref_image_short_edge(reference_image_short_edge)
+        pipe.register_to_config(reference_image_short_edge=resolved_short_edge)
+        if resolved_short_edge != H3_REF_IMAGE_SHORT_EDGE_DEFAULT:
+            logger.info(
+                "ref2va reference_image_short_edge=%d (default=%d)%s",
+                resolved_short_edge, H3_REF_IMAGE_SHORT_EDGE_DEFAULT,
+                " [per-request override]" if reference_image_short_edge is not None else " [H3_REF_IMAGE_SHORT_EDGE]",
+            )
+
+        # --- setup (canvas / frame count / reference prep) ---
+        # Reference images/videos/audio are decoded and resized here (each at its own
+        # resolution -- see references.py's module docstring). `num_frames` is already
+        # resolved above (this block's own input is `required=True` now -- see the
+        # `_num_frames_from_audio_reference` call site's comment).
+        setup_step = MiniMaxH3Ref2VASetupStep()
+        if still:
+            # 超短尺 (5秒未満) は setup step の duration バリデーションが弾くため、
+            # generate() の still と同じくこの1呼び出しの間だけ緩和する。
+            with _relaxed_min_duration():
+                _, state = setup_step(pipe, state)
+        else:
+            _, state = setup_step(pipe, state)
+        actual_num_frames = state.get("num_frames")
+        _pt.mark("setup_step(reference_normalize/resize)")  # PIL LANCZOS resize to ref_image_short_edge (CPU)
+
+        # --- text encode (references' vision blocks + prompt; still has TE on GPU) ---
+        if progress:
+            progress.update(phase="encoding", message="プロンプト+参照をエンコード中...")
+        # H3_PROMPT_EMBEDS_CACHE: 参照画像 + プロンプトが前回と同一なら TE を一切走らせない
+        # (`_te_attached` の窓にも入らない)。キーは TE オブジェクト id を含むので再ロードで失効する。
+        pe_key = _prompt_embeds_cache_key(
+            prompt, state.get("normalized_references"),
+            self._te_module if self._te_external else pipe.text_encoder,
+            self._encode_device, torch.bfloat16,
+        )
+        cached = _prompt_embeds_cache_get(pe_key)
+        if cached is not None:
+            prompt_embeds, text_token_tags = cached
+            logger.info("prompt_embeds cache HIT (key=%s): TE skipped", pe_key[:12])
+            _pt.mark("text_encode(prompt_embeds_cache_hit)")
+        else:
+            with self._te_attached(), torch.no_grad():
+                encoded = None
+                if H3_REF_PREFIX_CACHE_SINGLE:
+                    # 参照が同一 (画像参照のみ、音声/プロンプトは違ってよい) ならプレフィックスの
+                    # KV キャッシュを前回リクエストから使い回す。使えない構成 (動画参照あり等)
+                    # なら `None` が返り、下の従来経路へそのまま落ちる。
+                    encoded = _encode_ref2va_prompt_prefix_cached(
+                        pipe, prompt, state.get("normalized_references"),
+                        device=self._encode_device, dtype=torch.bfloat16,
+                    )
+                if encoded is None:
+                    encoded = _encode_ref2va_prompt(
+                        pipe, prompt, state.get("normalized_references"),
+                        device=self._encode_device, dtype=torch.bfloat16,
+                    )
+                prompt_embeds, text_token_tags = encoded
+            _pt.mark("text_encode(prefix_cache_or_direct)")  # whichever of the two _encode_ref2va_prompt* ran, as one unit -- see its own internal H3_PHASE_TIMING breakdown (gather_vision_features/build_presentation/conditioner_forward) for the split inside this
+            prompt_embeds, text_token_tags = self._to_compute_device(prompt_embeds, text_token_tags)
+            _pt.mark("to_compute_device")
+            _prompt_embeds_cache_put(pe_key, prompt_embeds, text_token_tags)
+        state.set("prompt_embeds", prompt_embeds)
+        state.set("text_token_tags", text_token_tags)
+        # フェーズ境界での中断チェック(encoding): プロンプト+参照のテキストエンコードが
+        # 終わった直後(generate() の t2va/fl2va 版と同じ位置)。
+        interrupt_controller.check()
+
+        # --- reference VAE encoding (image/video refs through vae, soundtracks through
+        # audio_vae) -- this is ref2va's analogue of fl2va's keyframe step, and needs the
+        # same "vae on GPU before transformer_ref is loaded" ordering in bnb-4bit mode:
+        # transformer_ref(66.3) + TE-nf4(21.0) + vae pair(11.0) would be ~98.3GB resident
+        # at once otherwise, over this card's ~95.6GB (identical three-way conflict to
+        # fl2va's, see generate()'s own comment on this). transformer_ref was already
+        # unconditionally freed above (before `_sync_shared_components_to_ref`/
+        # `_ensure_vaes`/`_load_text_encoder`), including the "already resident from a
+        # previous ref2va request's steady state" case -- see that comment for the bug
+        # this closes. Nothing more to free here; just bring vae onto GPU.
+        #
+        # H3_VOCAL_LOCK (opt-in, "0" default): set inside whichever branch below runs,
+        # while `audio_vae` is still GPU-resident (see `_build_vocal_lock_latents()`'s
+        # docstring for why it cannot wait until after `_vae_to_cpu()`). Declared here,
+        # ahead of the dispatch, so every branch (and the `H3_VOCAL_LOCK and
+        # vocal_lock_latents is not None` checks around each branch's own
+        # `timesteps_step` call) can rely on it always being defined, even for the
+        # `H3_VOCAL_LOCK=0` (default, fully inert) path.
+        vocal_lock_latents = None
+        if H3_LOWVRAM_GROUP:
+            # UPDATE (found via this task's own 32GB-ballast verification, after the
+            # original version of this branch -- which called `self._vae_to_gpu()`
+            # unconditionally above, before this `if`, mirroring the plain `bnb-4bit`
+            # branch below -- OOM'd right at that call): TE-nf4(21GB, still resident
+            # here) + vae pair(11GB) = 32GB already exceeds a 30GB-class card's budget
+            # on its own, *before* transformer_ref is even loaded -- a genuine
+            # TE-vs-vae conflict, unrelated to this mode's transformer choreography
+            # (which is why the original comment here, reasoning only about
+            # transformer_ref's tiny footprint, missed it). Prompt+reference text
+            # encoding (`_encode_ref2va_prompt`, this file's own no_grad-wrapped
+            # replacement for the retired `encode_prompt` staticmethod -- see its own
+            # docstring -- already ran above and does not need `_execution_device`) is
+            # TE's only job for this request, and it is already done by this point --
+            # so TE can be freed here, before `vae` goes to GPU, same as generate()'s
+            # own decode-window fix. Safe ordering for `_execution_device` (resolved by
+            # `reference_encoder_step`/`layout_step` below, per the pipe's own
+            # `_component_specs` order `text_encoder, ..., vae, ..., transformer_ref`):
+            # free TE FIRST, then bring `vae` onto GPU -- by the time
+            # `reference_encoder_step` runs, `text_encoder` is gone from the scan and
+            # `vae` is already GPU-resident, so `_execution_device` resolves to `vae`'s
+            # correct (GPU) location. The reverse order (`vae` to GPU while TE is still
+            # resident, then free TE) would also resolve correctly per the scan order,
+            # but freeing first avoids ever holding TE(21)+vae(11)=32GB at the same
+            # time even transiently.
+            with self._load_lock:
+                self._free_text_encoder(force=True)
+            self._vae_to_gpu()
+            state, ref_latent_cache_status = _ref2va_encode_references(pipe, state)
+            self._build_pins_with_room(pipe, state, progress)
+            if vocal_lock_effective:
+                # Must run inside this "audio_vae on GPU" window, before `_vae_to_cpu()`
+                # parks it back -- see `_build_vocal_lock_latents()`'s docstring.
+                vocal_lock_latents = _build_vocal_lock_latents(pipe, references, actual_num_frames)
+                if vocal_lock_latents is not None:
+                    state.set("audio_latents", vocal_lock_latents)
+            self._vae_to_cpu()
+            with self._load_lock:
+                self._ensure_transformer_ref(progress)
+
+            # 2026-11-17: ここでは TE を force-free 済みで vae も CPU へ戻しているため、自作ストリーマ
+            # (H3_GROUP_STREAM=own、diffusers の group offload フックが無い) では `_execution_device` が
+            # CPU 上の vae に落ち、layout の position_ids が CPU に作られて rope() で `cuda:0 and cpu` に
+            # なる (A4000 16GB・8GB 上限構成で実機再現、turbo の有無に無関係)。diffusers の group offload
+            # ではフック経由で transformer_ref の GPU を拾えていたため顕在化しなかった。transformer_ref の
+            # 先頭パラメータ (proj_in) は GPU に置かれるので、TE 外部常駐と同じピン窓で囲む。
+            with self._pin_execution_device_to_compute():
+                layout_step = MiniMaxH3Ref2VAPrepareLayoutStep()
+                _, state = layout_step(pipe, state)
+                condition_latents_step = MiniMaxH3PrepareConditionLatentsStep()
+                _, state = condition_latents_step(pipe, state)
+                latents_step = MiniMaxH3PrepareLatentsStep()
+                _, state = latents_step(pipe, state)
+                ref2va_latents_step = MiniMaxH3Ref2VAPrepareLatentsStep()
+                _, state = ref2va_latents_step(pipe, state)
+                timesteps_step = _make_set_timesteps_step()
+                if vocal_lock_effective and vocal_lock_latents is not None:
+                    vocal_lock_original_num_condition_audio_rows = _inflate_vocal_lock_condition_rows(
+                        state, state.get("num_audio_latents"), pipe.audio_channels
+                    )
+                _apply_frame0_pin(pipe, state)
+                _, state = timesteps_step(pipe, state)
+                _apply_last_pin(pipe, state)
+        elif H3_LOWVRAM:
+            self._vae_to_gpu("encode")  # H3_VAE_SPLIT 時は encode 側だけ (それ以外は従来どおり全体)
+            # Same `_execution_device` resolution trap as generate()'s own H3_LOWVRAM
+            # branch (see its long comment): `vae` sits between `text_encoder` and
+            # `transformer_ref` in the pipe's own component order, and stays a
+            # resident (if CPU-placed) `nn.Module` even outside its active phase -- so
+            # freeing TE before transformer_ref is loaded is only safe once every step
+            # that resolves its device via `_execution_device` has already run and
+            # materialized its tensors. Unlike the non-lowvram int8 branch below (which
+            # tolerates TE-nf4(21) + transformer_ref-int8(34) = 55GB coexisting briefly
+            # during the transformer_ref load, then frees TE right after via the
+            # deferred `force_free_te` further down), 55GB already exceeds a
+            # 48GB-class card -- so here the reference-encoder step AND
+            # layout_step/latents_step/timesteps_step all run first, while TE is still
+            # the GPU-resident model `_execution_device` resolves to, and only then is
+            # TE freed and transformer_ref loaded.
+            state, ref_latent_cache_status = _ref2va_encode_references(pipe, state)
+            self._build_pins_with_room(pipe, state, progress)
+            if vocal_lock_effective:
+                # Must run inside this "audio_vae on GPU" window, before `_vae_to_cpu()`
+                # parks it back -- see `_build_vocal_lock_latents()`'s docstring.
+                vocal_lock_latents = _build_vocal_lock_latents(pipe, references, actual_num_frames)
+                if vocal_lock_latents is not None:
+                    state.set("audio_latents", vocal_lock_latents)
+            if not (_keep_ref2va_active() and H3_KEEP_REF2VA_VAE):
+                self._vae_to_cpu()
+            else:
+                logger.info("ref2va: vae/audio_vae stay on GPU (H3_KEEP_REF2VA_VAE=1) -- skip CPU park")
+
+            layout_step = MiniMaxH3Ref2VAPrepareLayoutStep()
+            _, state = layout_step(pipe, state)
+            condition_latents_step = MiniMaxH3PrepareConditionLatentsStep()
+            _, state = condition_latents_step(pipe, state)
+            latents_step = MiniMaxH3PrepareLatentsStep()
+            _, state = latents_step(pipe, state)
+            ref2va_latents_step = MiniMaxH3Ref2VAPrepareLatentsStep()
+            _, state = ref2va_latents_step(pipe, state)
+            timesteps_step = _make_set_timesteps_step()
+            if vocal_lock_effective and vocal_lock_latents is not None:
+                vocal_lock_original_num_condition_audio_rows = _inflate_vocal_lock_condition_rows(
+                    state, state.get("num_audio_latents"), pipe.audio_channels
+                )
+            _apply_frame0_pin(pipe, state)
+            _, state = timesteps_step(pipe, state)
+            _apply_last_pin(pipe, state)
+
+            # TE 外部常駐 (`H3_TE_DEVICE`) のとき、この分岐の前提「layout 系ステップは
+            # TE が GPU 常駐のうちに走るので `_execution_device` が正しく解決される」は
+            # 成り立たない: TE は `_te_attached()` の窓の外では常にパイプから外れており
+            # (`text_encoder=None`)、直前の `_vae_to_cpu()` の後は components スキャンが
+            # CPU 常駐の vae/audio_vae に落ちて layout/latents/timesteps のテンソルが
+            # CPU に作られる → denoise の transformer_ref forward で `cuda:0 and cpu` の
+            # device 不一致になる (2026-08-20 実機で発症)。bnb-4bit/none 分岐のピン窓は
+            # transformer_ref ロード済みが前提でここでは使えない (この分岐はロードが
+            # layout の後) ため、バッチ経路 (`generate_ref_batch`) と同じ
+            # `_scene_state_to_compute` で denoise 前に運ぶ。TE 同居時は全テンソルが
+            # 既に GPU 上で no-op なので無条件に呼んでも安全だが、意図を明確にするため
+            # 外部常駐時に限定する。
+            if self._te_external:
+                self._scene_state_to_compute(state)
+
+            with self._load_lock:
+                if _keep_ref2va_active():
+                    # H3_KEEP_REF2VA=1: TE を解放せず、transformer_ref も常駐済みなら
+                    # ロードしない (`_ensure_transformer_ref` は冪等、初回だけ実ロード)。
+                    # layout 系ステップは既に走り終わっているので、TE が残っていても
+                    # `_execution_device` の罠 (上のコメント) には影響しない。
+                    logger.info(
+                        "ref2va: text_encoder resident (H3_KEEP_REF2VA=1) -- skip free/reload; "
+                        "transformer_ref %s",
+                        "resident -- skip load" if self._transformer_ref_loaded else "loading (first request)",
+                    )
+                else:
+                    self._free_text_encoder(force=True)
+                self._ensure_transformer_ref(progress)
+        elif TE_QUANT == "bnb-4bit":
+            self._vae_to_gpu()  # already has its own unconditional timing log
+            _pt.mark("vae_to_gpu")
+            state, ref_latent_cache_status = _ref2va_encode_references(pipe, state)
+            self._build_pins_with_room(pipe, state, progress)
+            _pt.mark("reference_encoder_step(vae_encode_condition_latents)")
+            if vocal_lock_effective:
+                # Must run inside this "audio_vae on GPU" window, before `_vae_to_cpu()`
+                # parks it back -- see `_build_vocal_lock_latents()`'s docstring.
+                vocal_lock_latents = _build_vocal_lock_latents(pipe, references, actual_num_frames)
+                if vocal_lock_latents is not None:
+                    state.set("audio_latents", vocal_lock_latents)
+            _pt.mark("vocal_lock_latents")  # no-op mark (0s) when H3_VOCAL_LOCK=0; else audio_vae encode of ref audio
+            self._vae_to_cpu()  # already has its own unconditional timing log
+            _pt.mark("vae_to_cpu")
+            with self._load_lock:
+                self._ensure_transformer_ref(progress)
+                _pt.mark("ensure_transformer_ref")  # no-op mark in int8 both-resident steady state (already has its own timing log when it actually (re)loads)
+                # NOTE: `transformer` (t2va's, freed at this method's entry in
+                # H3_TRANSFORMER_BOTH_RESIDENT mode) is deliberately NOT reloaded here.
+                # ref2va's denoise loop already runs a longer packed sequence than t2va's
+                # (reference condition rows are prepended ahead of the generated ones --
+                # see `force_free_te`'s comment below), so transformer_ref(34) +
+                # TE-nf4(21) = 55GB steady state is kept as the *only* budget carried
+                # into denoise, leaving the same headroom this task measured safe for
+                # ref2va's own activation footprint. Reloading `transformer` back is
+                # deferred to the decode section below (after denoise has finished
+                # needing headroom), the same "restore steady state right before the
+                # next request needs it, not a moment sooner than necessary" shape
+                # `generate()`'s own force_free_te reload already uses.
+
+            # --- layout / condition latents / latents / ref2va latents / timesteps ---
+            # Order matches `MiniMaxH3Ref2VACoreDenoiseStep`'s own block_classes list
+            # (modular_blocks_minimax_h3.py) exactly: the conditioning noise (image/video
+            # references) has to be drawn from the request's generator BEFORE the
+            # generated rows' own noise, and packed into `latents`/`audio_latents` AFTER.
+            #
+            # TE 外部常駐 (`H3_TE_DEVICE`) のときはピン窓の中で回す。TE を切り離すと
+            # `_execution_device` が CPU 上の audio_vae に落ち、layout がテンソルを CPU に
+            # 作ってしまい、デノイズの transformer forward で `cuda:0 and cpu` の
+            # device 不一致になる (generate() の非 lowvram 分岐で 2026-08-12 に踏んだのと
+            # 同型)。**この経路は 2026-08-13 に `_te_external_usable_for()` の 24GB 判定を
+            # 投影TE向けに分離するまでガードで塞がれており、一度も走っていなかった** --
+            # 緩和と同時に発火した。TE 同居時 (既定) は素通しで挙動はバイト単位で不変。
+            with self._pin_execution_device_to_compute() if self._te_external else _NullContext():
+                layout_step = MiniMaxH3Ref2VAPrepareLayoutStep()
+                _, state = layout_step(pipe, state)
+                condition_latents_step = MiniMaxH3PrepareConditionLatentsStep()
+                _, state = condition_latents_step(pipe, state)
+                latents_step = MiniMaxH3PrepareLatentsStep()
+                _, state = latents_step(pipe, state)
+                ref2va_latents_step = MiniMaxH3Ref2VAPrepareLatentsStep()
+                _, state = ref2va_latents_step(pipe, state)
+                timesteps_step = _make_set_timesteps_step()
+                if vocal_lock_effective and vocal_lock_latents is not None:
+                    vocal_lock_original_num_condition_audio_rows = _inflate_vocal_lock_condition_rows(
+                        state, state.get("num_audio_latents"), pipe.audio_channels
+                    )
+                _apply_frame0_pin(pipe, state)
+                _, state = timesteps_step(pipe, state)
+                _apply_last_pin(pipe, state)
+            _pt.mark("layout+condition_latents+latents+ref2va_latents+timesteps")
+        else:
+            # `none` mode: TE's job is done -- free it and bring in transformer_ref
+            # (vae is already permanently resident in this mode, so `_vae_to_gpu()` is a
+            # no-op here -- see its own guard -- kept for parity with the original
+            # unconditional call this branch used to share with the others above; the
+            # reference encoder step can run either before or after transformer_ref,
+            # doing it here mirrors generate()'s own `none`-mode ordering for keyframes).
+            self._vae_to_gpu()
+            with self._load_lock:
+                self._free_text_encoder()
+                self._ensure_transformer_ref(progress)
+            state, ref_latent_cache_status = _ref2va_encode_references(pipe, state)
+            self._build_pins_with_room(pipe, state, progress)
+            if vocal_lock_effective:
+                # `none` mode keeps `vae`/`audio_vae` permanently GPU-resident (see the
+                # branch comment above), so there is no "vae on GPU" window to miss here
+                # -- but for consistency with the other three branches (and in case that
+                # assumption ever changes) this still runs right after the reference
+                # encoder step, before anything else touches `audio_vae`.
+                vocal_lock_latents = _build_vocal_lock_latents(pipe, references, actual_num_frames)
+                if vocal_lock_latents is not None:
+                    state.set("audio_latents", vocal_lock_latents)
+
+            # --- layout / condition latents / latents / ref2va latents / timesteps ---
+            # TE 外部常駐 (`H3_TE_DEVICE`) のときはピン窓の中で回す。TE を切り離すと
+            # `_execution_device` が CPU 上の audio_vae に落ち、layout がレイアウト用
+            # テンソルを CPU に作ってしまい、デノイズで rope が
+            # `cuda:0 and cpu` の device 不一致で落ちる (generate() の非 lowvram 分岐で
+            # 2026-08-12 に踏んだのと同型)。**この経路は 2026-08-13 に
+            # `_te_external_usable_for()` の 24GB 判定を投影TE向けに緩めるまで
+            # ガードで塞がれており、一度も走っていなかった** -- 緩和と同時に発火した。
+            # `_pin_execution_device_to_compute()` は text_encoder/vae/audio_vae を一時的に
+            # 外して transformer(_ref) を先頭に見せる (transformer_ref は直前の
+            # `_ensure_transformer_ref()` でロード済みなので前提を満たす)。
+            # TE 同居時 (既定) は従来どおり素通しで、挙動はバイト単位で不変。
+            with self._pin_execution_device_to_compute() if self._te_external else _NullContext():
+                layout_step = MiniMaxH3Ref2VAPrepareLayoutStep()
+                _, state = layout_step(pipe, state)
+                condition_latents_step = MiniMaxH3PrepareConditionLatentsStep()
+                _, state = condition_latents_step(pipe, state)
+                latents_step = MiniMaxH3PrepareLatentsStep()
+                _, state = latents_step(pipe, state)
+                ref2va_latents_step = MiniMaxH3Ref2VAPrepareLatentsStep()
+                _, state = ref2va_latents_step(pipe, state)
+                timesteps_step = _make_set_timesteps_step()
+                if vocal_lock_effective and vocal_lock_latents is not None:
+                    vocal_lock_original_num_condition_audio_rows = _inflate_vocal_lock_condition_rows(
+                        state, state.get("num_audio_latents"), pipe.audio_channels
+                    )
+                _apply_frame0_pin(pipe, state)
+                _, state = timesteps_step(pipe, state)
+                _apply_last_pin(pipe, state)
+
+        # bnb-4bit mode (bf16 transformer_ref): force-free TE-nf4 (~21GB) before denoise,
+        # unconditionally (unlike generate()'s hires-fix-only `force_free_te` -- a
+        # reference always adds condition rows ahead of the generated ones, so ref2va's
+        # packed sequence is longer than plain t2va's even at the same target
+        # resolution/duration, and this task's own first real request reproduced the
+        # consequence: transformer_ref(66.3) + TE-nf4(21.0) = 87.5GB steady state left
+        # only ~8GB of headroom, and the very first denoise step OOM'd inside attention
+        # ("Tried to allocate 1.23 GiB" with 92.4GB already in use) with just one
+        # 2048px-short-edge image reference at 768x768/5s). Reloaded after decode,
+        # below -- same "restore the steady state for the next request" shape
+        # generate()'s own force_free_te reload uses.
+        #
+        # int8 mode (`H3_TRANSFORMER_BOTH_RESIDENT`): transformer_ref is only ~34GB, so
+        # transformer_ref(34) + TE-nf4(21) = 55GB leaves ~40GB of headroom for denoise
+        # activations -- comfortably more than the ~5GB t2va's own activations measured
+        # at 768x768 (see H3_INT8_MODULES_TO_NOT_CONVERT-adjacent log excerpt in this
+        # task's verification), so TE does not need to be force-freed here at all in
+        # this mode. (`transformer`, t2va's, was already freed at this method's entry in
+        # this mode and stays freed through denoise -- see that comment -- so the actual
+        # resident set during ref2va's denoise here is just transformer_ref + TE-nf4,
+        # identical in shape to bf16 mode's own post-force-free state, just without
+        # needing the force-free step to get there.)
+        #
+        # IMPORTANT (same reasoning as generate()'s force_free_te comment): this free is
+        # deliberately deferred until after layout_step/latents_step/timesteps_step above,
+        # not fused into the reference-encoder section further up. `_execution_device`
+        # resolves to the device of the *first* `nn.Module` still set on `self._pipe_ref`
+        # (== `self._pipe`), in the pipe's own `_component_specs` order -- `text_encoder`
+        # first, then `vae`. Freeing text_encoder before those three steps run would make
+        # `vae` (parked on CPU in bnb-4bit mode outside its active phase, which ended when
+        # `_vae_to_cpu()` ran above) the new first hit, silently resolving
+        # `_execution_device` to `cpu` -- the identical device-mismatch trap generate()'s
+        # own comment documents finding for its layout_step. Freeing TE only once those
+        # position_ids/layout tensors already exist on the correct device (set once here,
+        # and never touched again for the rest of the request) sidesteps it entirely.
+        # H3_LOWVRAM: always False here -- TE was already force-freed above, before
+        # transformer_ref was even loaded (see the H3_LOWVRAM branch above).
+        # H3_LOWVRAM_GROUP: always False here too -- transformer_ref's tiny actual GPU
+        # footprint never needed TE force-freed to make room for it in the first place
+        # (see the H3_LOWVRAM_GROUP branch above).
+        force_free_te = (
+            TE_QUANT == "bnb-4bit" and not H3_TRANSFORMER_BOTH_RESIDENT and not H3_LOWVRAM_ANY
+        )
+        if force_free_te:
+            with self._load_lock:
+                self._free_text_encoder(force=True)
+        _pt.mark("force_free_te")  # no-op mark (0s) in int8/H3_TRANSFORMER_BOTH_RESIDENT mode (force_free_te=False)
+        _pt.report(total_hint=time.time() - t_start)  # full encode-phase breakdown; sum should equal t_denoise - t_start below
+
+        # --- denoise loop, instrumented for progress polling (mirrors generate()'s
+        # non-upscale path exactly, against transformer_ref instead of transformer) ---
+        # denoise 開始直前の保険チェック(generate() と同じ位置、docstring 参照)。
+        interrupt_controller.check()
+        if progress:
+            progress.update(phase="denoising", step=0, total_steps=num_inference_steps, message="デノイズ中...")
+        t_denoise = time.time()
+        _tl("denoise_start")
+        step_times = []
+        cache_skips = [0]
+        out_height, out_width = state.get("height"), state.get("width")
+
+        # Instant-apply this request's cache/attn/turbo settings -- see generate()'s
+        # matching comment for the full reasoning. `transformer_ref` is confirmed
+        # resident by every branch above this point.
+        self._ensure_hyperflow_ref(progress=progress)
+        self.apply_instant_settings(self._pipe_ref.transformer_ref, instant, is_ref=True, progress=progress)
+        if H3_DENOISE_CUDAGRAPH and not isinstance(self._pipe_ref.transformer_ref.__dict__.get("forward"), _h3_graph.ForwardGraphRunner):
+            _h3_graph.ForwardGraphRunner(self._pipe_ref.transformer_ref).install()
+            logger.info("H3_DENOISE_CUDAGRAPH: ForwardGraphRunner installed on transformer_ref")
+
+        def _fbc_reset_and_context():
+            self._pipe_ref.transformer_ref._reset_stateful_cache()
+            return self._pipe_ref.transformer_ref.cache_context("h3")
+
+        denoise_step = _maybe_hyperflowify_denoise_step(MiniMaxH3Ref2VADenoiseStep())
+        orig_loop_step = denoise_step.loop_step
+
+        def timed_loop_step(components, bstate, i, t):
+            interrupt_controller.check()
+            if H3_TIMELINE:  # probe: ステップ単位の GPU 時間を正確に取る(計測時のみ同期)
+                torch.cuda.synchronize(DEVICE)
+            ts = time.time()
+            result = orig_loop_step(components, bstate, i=i, t=t)
+            if H3_TIMELINE:
+                torch.cuda.synchronize(DEVICE)
+            step_times.append(time.time() - ts)
+            _tl(f"denoise_step {i} done")  # H3_MEM_PROBE: 各ステップ後の PyTorch 外
+            if instant["effective_cache"] == "fbc":
+                cache_skips[0] += self._fbc_last_step_was_skip_ref()
+            if progress:
+                progress.update(step=i + 1, message=f"デノイズ中 {i + 1}/{num_inference_steps}")
+            return result
+
+        denoise_step.loop_step = timed_loop_step
+        if instant["effective_cache"] == "fbc":
+            # Per-request reset -- see generate()'s matching comment for why this is
+            # required (a stale head-block residual from a previous call could otherwise
+            # make step 0 wrongly skip).
+            self._pipe_ref.transformer_ref._reset_stateful_cache()
+            with self._pipe_ref.transformer_ref.cache_context("h3"):
+                _, state = denoise_step(pipe, state)
+        else:
+            _, state = denoise_step(pipe, state)
+        denoise_time = time.time() - t_denoise
+        _tl("denoise_end(cpu)")
+        if H3_TIMELINE:  # probe: denoise の GPU 遅れと after_denoise の GPU 時間を分けて見る(計測時のみ同期)
+            torch.cuda.synchronize(DEVICE)
+            _tl("denoise_end(gpu)")
+
+        # PR #14355 note: unpatchify is a separate step now (`MiniMaxH3AfterDenoiseStep`,
+        # decoders.py) -- see `generate()`'s matching comment for the full contract. Has to
+        # run once, right after the denoise loop and before either decode step below;
+        # matches where `after_denoise` sits in `MiniMaxH3Ref2VACoreDenoiseStep`'s own
+        # block list (modular_blocks_minimax_h3.py). Unlike t2va/fl2va,
+        # `num_condition_video_rows`/`num_condition_audio_rows` on `state` (set by the
+        # layout step above) are NOT zero here -- a reference always adds condition rows,
+        # which is exactly what this step drops before reshaping the generated rows back
+        # into a 5D video tensor / channel-major audio tensor.
+        #
+        # H3_VOCAL_LOCK: `num_condition_audio_rows` was inflated (by whichever branch
+        # ran above, via `_inflate_vocal_lock_condition_rows()`) to freeze the
+        # generated audio rows through the just-finished denoise loop -- see that
+        # function's docstring for why it has to stay inflated in `state` all the way
+        # through the `denoise_step(pipe, state)` call above. It MUST be restored here,
+        # before `MiniMaxH3AfterDenoiseStep` runs: that step slices the generated rows
+        # as `audio_latents[num_condition_audio_rows:]` and reshapes them assuming the
+        # *un*-inflated (reference-rows-only) count -- left inflated, the slice would be
+        # empty and the reshape would fail (`decoders.py`'s
+        # `audio_rows.reshape(components.audio_channels, block_state.num_audio_latents, ...)`).
+        if vocal_lock_effective and vocal_lock_latents is not None:
+            _restore_vocal_lock_condition_rows(state, vocal_lock_original_num_condition_audio_rows)
+        _restore_frame0_pin(state)
+        after_denoise_step = MiniMaxH3AfterDenoiseStep()
+        _, state = after_denoise_step(pipe, state)
+        _tl("after_denoise_step")
+        if H3_TIMELINE:
+            torch.cuda.synchronize(DEVICE)
+            _tl("after_denoise_step(gpu)")
+
+        # --- decode (shared MiniMaxH3VideoDecodeStep/MiniMaxH3AudioDecodeStep -- no
+        # ref2va-specific decode step exists; `MiniMaxH3AfterDenoiseStep` just above
+        # already dropped the reference condition rows, so these two only ever see the
+        # generated rows) ---
+        # --- H3_DECODE_STREAM / H3_DECODE_DEVICE (既定 OFF): decode を denoise から分離する ---
+        # 条件を満たすときだけ、denoise 直後に生成ロックを手放し、decode + uint8 変換を専用
+        # ストリーム/別 GPU で行う (`_decode_ref2va_deferred` の docstring に安全性の根拠)。
+        # 満たさない/フラグ OFF なら下の従来経路 (インライン decode) がそのまま走る。
+        _decode_deferred = self.decode_deferred_active()
+        decode_info = None
+        if _decode_deferred:
+            _holder = [state.get("latents"), state.get("audio_latents")]
+            # 重い参照を手放してから (= 次リクエストに VRAM を返してから) 生成ロックを解放する。
+            state = prompt_embeds = text_token_tags = encoded = vocal_lock_latents = None
+            (frames_uint8, audio_np, sampling_rate, rms, peak, peak_vram, decode_time,
+             decode_info) = self._decode_ref2va_deferred(pipe, _holder, progress, on_denoise_done)
+        else:
+            if progress:
+                progress.update(phase="decoding", message="動画/音声をデコード中...")
+            # bf16 mode: transformer_ref(66.3) + TE-nf4(21.0) + vae pair(11.0) would exceed
+            # this card's ~95.6GB (same three-way conflict as everywhere else in this
+            # file), so transformer_ref is dropped for this short decode window and
+            # reloaded right after (see below).
+            # int8 both-resident mode: `transformer` (t2va's) was already freed at this
+            # method's entry and never reloaded before now (see the entry-section and
+            # force_free_te comments above) -- resident set going into decode is just
+            # transformer_ref(34) + TE-nf4(21) = 55GB, and adding the vae pair(11) is only
+            # 66GB, comfortably under budget. So transformer_ref does NOT need to be
+            # dropped here in this mode; it is left alone (stays resident straight through
+            # decode and into the next request, which is the whole point of int8 mode for
+            # ref2va<->ref2va requests specifically).
+            # H3_LOWVRAM_GROUP: `transformer_ref` is left alone here -- same reasoning as
+            # generate()'s own decode section (a group-offloaded transformer_ref's actual
+            # GPU footprint never conflicted with the vae pair's headroom in the first
+            # place). TE-nf4 DOES need force-freeing here though, for the same reason found
+            # by this task's own 32GB-ballast diagnostic against generate()'s t2va path (see
+            # that decode section's own comment for the full `_log_gpu_tensor_diag()`
+            # investigation): TE-nf4's own ~21GB is real, live, referenced memory, not
+            # reclaimable via `empty_cache()` alone, and it is not needed by either decode
+            # step (MiniMaxH3VideoDecodeStep/MiniMaxH3AudioDecodeStep only touch
+            # vae/audio_vae/video_processor). `force_free_te` was already True and did the
+            # force-free earlier in this method (before denoise, per its own definition
+            # above) in the non-group-mode branches, but H3_LOWVRAM_GROUP always has
+            # `force_free_te=False` (transformer_ref's tiny footprint never needed it
+            # before denoise) -- so it has to be freed here, at decode, instead.
+            def _restore_decode_steady_state_ref():
+                # generate() の `_restore_decode_steady_state()` と同じ役割の ref2va 版。
+                # 正常系と decode 例外時の両方から呼ぶ(例外時に復元しないと後続リクエストが
+                # 不整合な常駐セットを引き継いで連鎖 OOM する -- generate() 側の同名 closure の
+                # コメント参照)。
+                if not (_keep_ref2va_active() and H3_KEEP_REF2VA_VAE):
+                    self._vae_to_cpu()
+                if TE_QUANT == "bnb-4bit" and not H3_LOWVRAM_ANY:
+                    with self._load_lock:
+                        self._ensure_transformer_ref(progress)
+                        if force_free_te:
+                            # Restore the bnb-4bit steady state (transformer_ref + TE-nf4 both
+                            # resident) for the *next* request -- this request force-freed TE-nf4
+                            # before denoise to make room for the reference-lengthened sequence's
+                            # attention activations (see above). Reloaded after transformer_ref so
+                            # the two big reloads are not competing for VRAM at the same time,
+                            # mirroring generate()'s own force_free_te reload ordering.
+                            self._load_text_encoder(progress)
+                        if H3_TRANSFORMER_BOTH_RESIDENT and H3_EAGER_VARIANT_RESTORE:
+                            # Restore the int8 both-resident steady state (`transformer` +
+                            # `transformer_ref` + TE-nf4 all resident) for the *next* request.
+                            # `transformer` (t2va's) was freed at this method's entry to make
+                            # room for the reference VAE-encode step and has stayed freed
+                            # through denoise/decode since (see the entry-section comment).
+                            # Now that decode's own vae-pair trip is done (`_vae_to_cpu()` just
+                            # above), there is headroom again: transformer_ref(34) + TE-nf4(21)
+                            # = 55GB resident, +34GB for this reload = 89GB, the same steady
+                            # state `generate()`'s own t2va path settles into. Reloaded last
+                            # (after transformer_ref/TE, whichever of those needed restoring)
+                            # so it is not competing with them for VRAM during their own
+                            # reloads.
+                            self._ensure_transformer(progress)
+                elif H3_LOWVRAM_GROUP:
+                    # `transformer_ref` was force-freed unconditionally at this method's entry
+                    # (see the entry-section comment) and is not reloaded here -- ref2va never
+                    # keeps a cross-request transformer_ref steady state in this mode (matches
+                    # plain bnb-4bit's own non-both-resident choice). TE-nf4 is reloaded though,
+                    # for the same reasoning as generate()'s own t2va decode tail: the next
+                    # request (t2va or ref2va) needs TE first regardless, so restoring it now
+                    # avoids paying its reload cost on that request's own critical path.
+                    with self._load_lock:
+                        self._load_text_encoder(progress)
+                # H3_LOWVRAM: deliberately do NOT reload transformer_ref/TE here -- same
+                # "nothing big resident between requests" reasoning as generate()'s own
+                # lowvram decode tail.
+
+            if _keep_ref2va_active():
+                # H3_KEEP_REF2VA=1: decode 窓でも transformer_ref/TE を落とさない (LOWVRAM=1 では
+                # 元々 decode 後に再ロードしないので、ここで落とすと次リクエストが丸ごと再ロードになる)。
+                logger.info("ref2va: transformer_ref/text_encoder stay resident through decode (H3_KEEP_REF2VA=1)")
+            elif TE_QUANT == "bnb-4bit" and not H3_TRANSFORMER_BOTH_RESIDENT and not H3_LOWVRAM_GROUP:
+                self._free_transformer_ref()
+            elif H3_LOWVRAM_GROUP:
+                with self._load_lock:
+                    self._free_text_encoder(force=True)
+            _dbg_pre_peak = 0.0
+            if H3_DEBUG_DECODE_MEM:
+                # 窓前までのピークを退避してからリセット (結果の peak_vram_gb は合成して保つ)。
+                torch.cuda.synchronize()
+                _dbg_pre_peak = torch.cuda.max_memory_allocated() / 1e9
+                logger.info("[DECODE_MEM] before vae_to_gpu: pre-window peak=%.2fGB gpu=%s", _dbg_pre_peak, gpu_mem_gb())
+                torch.cuda.reset_peak_memory_stats()
+            self._vae_to_gpu("decode")  # H3_VAE_SPLIT 時は decode 側だけ (それ以外は従来どおり全体)
+            if H3_DEBUG_DECODE_MEM:
+                logger.info("[DECODE_MEM] after vae_to_gpu: gpu=%s", gpu_mem_gb())
+            t_decode = time.time()
+            try:
+                video_decode_step = _cpu_norm_video_decode_step()
+                _, state = video_decode_step(pipe, state)
+                audio_decode_step = MiniMaxH3AudioDecodeStep()
+                _, state = audio_decode_step(pipe, state)
+                decode_time = time.time() - t_decode
+
+                videos = state.get("videos")
+                audio = state.get("audio")
+                sampling_rate = state.get("sampling_rate")
+
+                video_tensor = videos[0] if isinstance(videos, list) else videos
+                # 全長ぶんの中間テンソルを GPU に積まないよう、フレームを小分けにして
+                # CPU の出力配列へ直接書き込む (frames_to_uint8 の docstring 参照)。
+                frames_uint8 = frames_to_uint8(video_tensor)
+                audio_np = audio[0].float().cpu().numpy()
+                rms = float(np.sqrt(np.mean(audio_np**2)))
+                peak = float(np.max(np.abs(audio_np)))
+
+                peak_vram = torch.cuda.max_memory_allocated() / 1e9
+                if H3_DEBUG_DECODE_MEM:
+                    logger.info("[DECODE_MEM] decode window peak=%.2fGB gpu=%s", peak_vram, gpu_mem_gb())
+                    peak_vram = max(peak_vram, _dbg_pre_peak)
+
+                del video_tensor, videos, audio
+                gc.collect()
+                torch.cuda.empty_cache()
+            except BaseException:
+                logger.exception(
+                    "ref2va decode failed -- freeing partial buffers and restoring the steady "
+                    "state before re-raising (so the next request does not inherit a corrupted "
+                    "resident set)"
+                )
+                gc.collect()
+                torch.cuda.empty_cache()
+                try:
+                    _restore_decode_steady_state_ref()
+                except Exception:
+                    # 復元自体の失敗で元の decode 例外を潰さない(原因情報は元例外側にある)。
+                    logger.exception("steady-state restore after ref2va decode failure also failed")
+                raise
+
+            _restore_decode_steady_state_ref()
+
+        if progress:
+            progress.update(phase="muxing", message="mp4へmux中...")
+        ref_mode = "ref2i" if still else "ref2va"
+        job_stub = f"{ref_mode}_{int(t_start)}"
+        mp4_path = self.output_dir / f"{job_stub}.mp4"
+        _t_mux0 = time.time()
+        _tl("decode_done(before_mux)")
+        _mux_mp4(frames_uint8, audio_np, sampling_rate, FPS, mp4_path, mute=mute)
+        mux_time = time.time() - _t_mux0
+        _tl("mux_done")
+
+        # 参照付き静止画モード: 中央フレームを PNG として書き出す (generate() の still と同じ)
+        png_path = None
+        still_frame_index = None
+        if still:
+            still_frame_index = len(frames_uint8) // 2
+            png_path = self.output_dir / f"{job_stub}.png"
+            Image.fromarray(frames_uint8[still_frame_index]).save(png_path)
+
+        result = {
+            "prompt": prompt,
+            "height": out_height,
+            "width": out_width,
+            "num_frames_requested_seconds": seconds,
+            "num_frames": actual_num_frames,
+            "duration_s": actual_num_frames / FPS,
+            "num_inference_steps": num_inference_steps,
+            "seed": seed,
+            "denoise_time_s": round(denoise_time, 2),
+            "decode_time_s": round(decode_time, 2),
+            "avg_step_time_s": round(sum(step_times) / len(step_times), 3) if step_times else None,
+            "step_times_s": [round(x, 3) for x in step_times],
+            "peak_vram_gb": round(peak_vram, 2),
+            "ram": ram_gb(),
+            "audio_rms": rms,
+            "audio_peak": peak,
+            "audio_sampling_rate": sampling_rate,
+            "mp4_path": str(mp4_path),
+            "mp4_filename": mp4_path.name,
+            "still": int(still),
+            "still_frames": still_frames if still else None,
+            "still_frame_index": still_frame_index,
+            "png_path": str(png_path) if png_path else None,
+            "png_filename": png_path.name if png_path else None,
+            "total_elapsed_s": round(time.time() - t_start, 2),
+            "mode": ref_mode,
+            "te_quant": TE_QUANT,
+            "transformer_quant": H3_TRANSFORMER_QUANT,
+            "lowvram": H3_LOWVRAM_RAW,
+            "attn_backend": instant["attn"],
+            "lean_block_last": self._lean_last(),
+            "cache_mode": instant["cache"] if not instant["turbo"] else "none (force-disabled by turbo=1)",
+            "cache": instant["effective_cache"],
+            "cache_threshold": instant["cache_threshold"] if instant["effective_cache"] == "fbc" else None,
+            "turbo_lora": instant["turbo"],
+            "turbo": instant["turbo"],
+            "mute": bool(mute),
+            "cache_skipped_steps": cache_skips[0] if instant["effective_cache"] == "fbc" else None,
+            "reference_image_short_edge": resolved_short_edge,
+            "vocal_lock": bool(vocal_lock_effective),
+            "references_summary": [
+                {"index": index, "kind": kind, "has_audio": bool(references[index].has_audio)}
+                for index, kind in enumerate(kinds)
+            ],
+        }
+        # --- 以下は新フラグ (H3_REF_LATENT_CACHE / H3_DECODE_*) が有効なときだけ付く追加キー ---
+        # (フラグ OFF の既定では従来と同一のキー集合を返す)
+        if H3_REF_LATENT_CACHE:
+            result["ref_latent_cache"] = ref_latent_cache_status
+        if decode_info is not None:
+            result["decode_mode"] = decode_info
+            result["mux_time_s"] = round(mux_time, 2)
+        if progress:
+            progress.update(phase="done", message="完了", result_path=str(png_path) if png_path else str(mp4_path))
+        logger.info("ref2va generation done: %s",
+                     json.dumps({k: v for k, v in result.items() if k != "ram"}, ensure_ascii=False))
+        return result
+
+    def generate_ref_batch(

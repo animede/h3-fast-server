@@ -1,0 +1,144 @@
+    def _decode_ref2va_deferred(self, pipe, holder: list, progress, on_denoise_done):
+        r"""ref2va の decode (video VAE + audio VAE) + uint8 変換を、denoise から分離して実行する。
+
+        `holder` は `[video_latents, audio_latents]` (呼び出し側がローカル参照を残さないための
+        受け渡し用リスト。ここで pop して、decode 完了時に解放する)。
+
+        **なぜ生成ロック解放後に decode して安全か** (`H3_DECODE_STREAM=1` のとき):
+          1. この時点で transformer の仕事は終わっており、残りの入力は latent 2本だけ。
+             以降 decode が触るのは VAE の重みと自分の中間テンソルだけで、`state` /
+             scheduler / transformer / TE / KV キャッシュには一切触れない。
+          2. VAE モジュールはステートレス (`autoencoder_kl_minimax_h3.py` に feature cache 等の
+             インスタンス状態なし。tiling フラグは常に True のまま誰も書き換えない)。次の
+             リクエストの参照エンコード (同じ video VAE の encode) と同じ重みを読むだけ。
+             VAE の GPU⇔CPU 往復 (`_vae_to_cpu`) は KEEP_REF2VA_VAE=1 では起きない
+             (`decode_deferred_active` がこの構成を成立条件にしている)。
+          3. torch の current stream / autocast / no_grad はスレッドローカル。`=1` では
+             デフォルト (legacy) ストリームに両スレッドの演算が投入され、GPU 上では投入順に
+             処理される (カーネルの真の同時実行は無いが、飢餓も起きない)。`=2` は専用ストリーム
+             (PyTorch の side stream は non-blocking) で真に重なるが、sage attention 等
+             「current stream を尊重しないカーネル」が共有 VAE に混ざると壊れるため、native
+             attention に固定した decode 専用コピーを使う (`_ensure_decode_vaes`)。
+          4. 入力 latent は denoise と同じスレッドで `synchronize` 済み、decode 完了
+             (`.cpu()` で同期) まで本スレッドが保持するので、use-after-free は起きない。
+          5. decode 同士は `_decode_lock` で直列化 (次々リクエストの decode が重なって VRAM を
+             二重に積まない)。mux はロック外 (CPU のみ)。
+          6. 注意: 重なっている間は (a) `torch.cuda.reset_peak_memory_stats()` を次リクエストが
+             呼ぶので同一 GPU 上のピーク統計は信頼できない、(b) 同一 GPU の SM を取り合うので
+             denoise/decode とも単体より遅くなる、(c) VRAM は両者の和が要る (96GB 機の
+             resident 構成では余裕があるが、48GB 以下では `H3_DECODE_DEVICE` で別 GPU に逃がす)。
+        `H3_DECODE_DEVICE` のみ (STREAM なし) の場合はロックを手放さない: 純粋に decode を
+        別 GPU へオフロードするだけ (VRAM を cuda:0 から外す効果。レイテンシは同等)。
+        """
+        from contextlib import nullcontext
+
+        dev = self._decode_target_device()
+        separate = dev != DEVICE
+        lat, alat = holder.pop(0), holder.pop(0)
+        _tl("pre_sync")
+        torch.cuda.synchronize(DEVICE)  # denoise + unpatchify の GPU 作業が完了していること
+        _tl("post_sync")
+        _dump_dir = os.environ.get("H3_DEBUG_DUMP_LATENT", "").strip()  # probe 用 (既定 OFF): 標準/light の同一 latent 比較
+        if _dump_dir:
+            os.makedirs(_dump_dir, exist_ok=True)
+            torch.save({"video": lat.detach().cpu(), "audio": alat.detach().cpu()},
+                       os.path.join(_dump_dir, f"lat_{int(time.time() * 1000)}_{lat.shape[2]}f.pt"))
+        peak_at_release = torch.cuda.max_memory_allocated() / 1e9
+        released = False
+        if H3_DECODE_STREAM and on_denoise_done is not None:
+            on_denoise_done()
+            released = True
+            _tl("lock_released")
+        t_wait0 = time.time()
+        if progress:
+            progress.update(phase="decoding", message="動画/音声をデコード中...")
+        info: dict = {
+            "device": str(dev), "separate_gpu": separate, "stream": bool(H3_DECODE_STREAM),
+            "side_stream": bool(H3_DECODE_STREAM_SIDE),
+            "lock_released_before_decode": released,
+            "decode_vae": H3_DECODE_VAE_REPO or "standard",
+        }
+        with self._decode_lock:
+            info["decode_lock_wait_s"] = round(time.time() - t_wait0, 3)
+            if separate or H3_DECODE_STREAM_SIDE or H3_DECODE_VAE:
+                self._ensure_decode_vaes()
+                vae, audio_vae = self._decode_vae, self._decode_audio_vae
+            else:
+                vae, audio_vae = pipe.vae, pipe.audio_vae
+            if separate:
+                torch.cuda.reset_peak_memory_stats(dev)
+            if H3_DECODE_STREAM_SIDE and self._decode_stream is None:
+                with torch.cuda.device(dev):
+                    self._decode_stream = torch.cuda.Stream(device=dev)
+            stream = self._decode_stream if H3_DECODE_STREAM_SIDE else None
+            t_dec = time.time()
+            with torch.cuda.device(dev), (torch.cuda.stream(stream) if stream is not None else nullcontext()), \
+                    torch.no_grad():
+                t_x = time.time()
+                if separate:
+                    # **GPU 間の直接コピー (P2P) は使わない**: この機 (RTX PRO 6000 + RTX PRO 5000,
+                    # PCIe NODE 接続) では `tensor.to("cuda:1")` が can_device_access_peer=True
+                    # にもかかわらず**無警告で全要素 0 を書き込む** (2026-10-05 実機、float 100M 要素
+                    # まで全サイズで再現)。最初の A/B で GPU1 decode が「ゼロ latent の decode」に
+                    # なり PSNR 11dB の別物映像になって発覚した。latent は数 MB なので必ず
+                    # ホスト経由でステージングする (実測 ~2ms)。
+                    lat_d = lat.detach().cpu().to(dev)
+                    alat_d = alat.detach().cpu().to(dev)
+                    torch.cuda.synchronize(dev)
+                else:
+                    lat_d, alat_d = lat, alat
+                info["latent_transfer_s"] = round(time.time() - t_x, 4)
+                info["latent_transfer_mb"] = round((lat.numel() * lat.element_size()
+                                                    + alat.numel() * alat.element_size()) / 1e6, 2)
+                mean = torch.tensor(vae.config.latents_mean, device=dev).view(1, -1, 1, 1, 1)
+                std = torch.tensor(vae.config.latents_std, device=dev).view(1, -1, 1, 1, 1)
+                x = lat_d * std + mean
+                sol_u8 = None
+                if H3_SOL_UINT8 and isinstance(vae, _SolDecodeVAE):
+                    sol_u8 = vae.decode_uint8(x)  # (F,H,W,3) uint8 numpy、GPU 上で変換済み
+                    video = None
+                else:
+                    with torch.autocast(device_type="cuda", dtype=torch.float16):
+                        video = vae.decode(x, return_dict=False)[0]
+                    video = video.cpu()  # 同期。fp16 のまま CPU へ降ろして CPU 側で逆正規化 (既定経路と同じ)
+                a_mean = torch.tensor(audio_vae.config.latents_mean, device=dev).view(1, -1, 1)
+                a_std = torch.tensor(audio_vae.config.latents_std, device=dev).view(1, -1, 1)
+                audio = audio_vae.decode(alat_d * a_std + a_mean, return_dict=False)[0]
+                audio = audio.float().permute(1, 0, 2)
+                audio_np = audio[0].float().cpu().numpy()
+                sampling_rate = pipe.audio_sampling_rate
+                if separate:
+                    info["decode_peak_vram_gb"] = round(torch.cuda.max_memory_allocated(dev) / 1e9, 2)
+            if sol_u8 is not None:
+                decode_time = time.time() - t_dec
+                frames_uint8 = sol_u8
+                videos = video_tensor = None
+                info["uint8_s"] = 0.0
+                info["sol_uint8_on_gpu"] = True
+            else:
+                pixel_mean = torch.tensor(pipe.pixel_mean).view(1, -1, 1, 1, 1)
+                pixel_std = torch.tensor(pipe.pixel_std).view(1, -1, 1, 1, 1)
+                video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
+                videos = pipe.video_processor.postprocess_video(video, output_type="pt")
+                decode_time = time.time() - t_dec
+                video_tensor = videos[0] if isinstance(videos, list) else videos
+                t_u8 = time.time()
+                frames_uint8 = frames_to_uint8(video_tensor)
+                info["uint8_s"] = round(time.time() - t_u8, 3)
+            rms = float(np.sqrt(np.mean(audio_np**2)))
+            peak = float(np.max(np.abs(audio_np)))
+            peak_vram = peak_at_release
+            del lat, alat, lat_d, alat_d, x, video, videos, video_tensor, audio
+            if not released:
+                # 重なりのない構成では従来どおり掃除する。生成ロックを手放して重ねている間は
+                # `torch.cuda.empty_cache()` を呼ばない: これは**全デバイス**のキャッシュを解放する
+                # (current device だけではない) ため、別 GPU 上で走行中の次リクエストの割り当て
+                # キャッシュまで cudaFree してしまう。実際に cuda:1 側で呼んだ empty_cache が
+                # cuda:0 で denoise 中の次リクエストを "illegal memory access" で落とした
+                # (2026-10-05 実機)。gc.collect() も同様にやらない。
+                gc.collect()
+                with torch.cuda.device(dev):
+                    torch.cuda.empty_cache()
+        return frames_uint8, audio_np, sampling_rate, rms, peak, peak_vram, decode_time, info
+
+    def status(self) -> dict:

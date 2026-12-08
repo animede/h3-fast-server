@@ -1,0 +1,26 @@
+
+    def _apply_turbo_lora_checkpoint(self, transformer, is_ref: bool = False) -> int:
+        """設定済みの turbo LoRA をダウンロード → キー形式を判定 → 形式に応じた適用
+        関数へディスパッチする (`_ensure_transformer` の起動時適用と
+        `_apply_turbo_setting` の遅延適用、両呼び出し元の共通化)。
+
+        comfy 形式 (Ostris 版) × int8 はここで明確に拒否する -- import 時のガードは
+        リポジトリ名の予備判定 (`_TURBO_COMFY_REPOS`) しかできないため、未知リポジトリの
+        comfy 形式チェックポイントはこの実ファイル判定が最後の砦。"""
+        lora_path = self._download_turbo_lora_if_needed(is_ref=is_ref)
+        lora_format = detect_turbo_lora_format(lora_path)
+        if lora_format == "comfy":
+            if H3_TRANSFORMER_QUANT == "int8":
+                raise ValueError(
+                    "comfy形式 (融合QKV) の turbo LoRA は int8 transformer に適用できません "
+                    "(fuse_projections() の torch.cat が Int8Tensor 非対応)。既定の "
+                    "diffusers ネイティブ形式 (lightx2v/Minimax-h3-Turbo) を使うか、"
+                    "int8/低VRAM を無効にしてください。"
+                )
+            return apply_turbo_lora(transformer, lora_path)
+        return apply_diffusers_turbo_lora(
+            transformer, lora_path,
+            resolve_turbo_lora_scale(lora_format, lora_path),
+        )
+
+    def 

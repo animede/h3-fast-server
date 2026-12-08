@@ -1,0 +1,52 @@
+    def _load_te_from_prequant(self, cache_dir: Path, progress: ProgressState | None = None) -> bool:
+        """量子化済みキャッシュから TE を読む。成功したら True。
+
+        読めなかった場合(壊れている・transformers のバージョン差など)は**例外を投げず
+        False を返す** -- キャッシュは高速化であって機能ではないので、失敗したら通常の
+        ロード経路へ黙って落ちるのが正しい。壊れたキャッシュは呼び出し側が作り直す。
+        """
+        if not (cache_dir / "config.json").exists():
+            return False
+        if progress:
+            progress.update(
+                phase="loading_text_encoder",
+                message="text_encoder (量子化済みキャッシュ) をロード中...",
+            )
+        t0 = time.time()
+        try:
+            from transformers import AutoModelForImageTextToText
+
+            te = AutoModelForImageTextToText.from_pretrained(
+                str(cache_dir), dtype=torch.bfloat16,
+                device_map=H3_TE_DEVICE if self._te_external else "cuda",
+            )
+        except Exception:
+            logger.exception("量子化済み TE キャッシュの読み込みに失敗、通常経路へフォールバック: %s", cache_dir)
+            return False
+        # tokenizer/processor はキャッシュ対象外(小さく、量子化とも無関係)なので
+        # 通常どおりロードする。text_encoder だけを差し替える。
+        self._pipe.load_components(names=["tokenizer", "processor"])
+        self._pipe.text_encoder = te
+        self._text_encoder_loaded = True
+        logger.info(
+            "text_encoder loaded from prequantized cache in %.1fs (%s). gpu=%s",
+            time.time() - t0, cache_dir, gpu_mem_gb(),
+        )
+        _install_patch_embed_linear(self._pipe.text_encoder)  # no-op unless H3_PATCH_EMBED_LINEAR=0
+        _install_qwen3vl_submodule_timing(self._pipe.text_encoder)  # no-op unless H3_PHASE_TIMING=1
+        if H3_TE_DIET and not self._te_external:
+            _apply_te_diet(self._pipe.text_encoder)  # no-op unless H3_TE_DIET=1 (bnb-4bit TE only)
+            logger.info("text_encoder after H3_TE_DIET. gpu=%s", gpu_mem_gb())
+        if H3_TE_STREAM and not self._te_external:
+            t_stream = time.time()
+            pinned = _apply_te_stream(self._pipe.text_encoder)  # after diet (same order as LTX2.5)
+            logger.info(
+                "text_encoder after H3_TE_STREAM (window=%d, pinned %.2fGiB, %.1fs). gpu=%s ram=%s",
+                H3_TE_STREAM_WINDOW, pinned, time.time() - t_stream, gpu_mem_gb(), ram_gb(),
+            )
+        self._detach_te_if_external()
+        # フェーズ境界での中断チェック(loading_text_encoder)。
+        interrupt_controller.check()
+        return True
+
+    def _save_te_prequant(self, cache_dir: Path):

@@ -70,3 +70,14 @@ scripts/        setup(依存と重みの取得、量子化キャッシュの作�
 1. ref2va 最小エンジン(quant / te / lora / pins / sol / engine / mux)で、352×640・7.29 秒クリップの連続生成 4.2s(PRO 6000)を再現
 2. fl2va / t2va を同じ常駐で(5 秒クリップ 4s 級の確認。base の compile を効かせる)
 3. ワークフロー(分割・固定・結合)→ API → MCP → setup → README(日英)
+
+## 進捗(2026-12-08)
+
+- 骨格(LICENSE / NOTICE / requirements / pyproject)と設計を置いた。
+- 自己完結の部品を移植元から機械的に取り出し、構文と未定義名の検査を通した(環境変数の既定を固定プロファイル向けに整理):
+  `quant.py`(pruned.py 全体)、`te_stream.py`(testream.py + TE diet)、`sol.py`、`lora.py`(ラッパー・融合・形式判定・スケール)、
+  `pins.py`(vocal_lock・先頭・末尾固定)、`prompt.py`(埋め込みキャッシュ・参照 prefix cache・参照符号化・timesteps)、`mux.py`。
+  まだ import して動かしてはいない(エンジン本体が無い)。
+- `docs/port-notes-*.txt`: engine.py を書くときの手本として、移植元の generate_ref2va(1,004 行)/ transformer_ref の読み込み /
+  TE の読み込み / deferred decode / LoRA 適用を切り出したもの。設計に沿って段取りを削り、常駐前提で書き直す。
+- 次: `config.py`(32gb-blackwell の固定値)→ `engine.py`(常駐の組み立て、generate_ref2va)→ 352×640・7.29 秒クリップの連続生成 4.2s の再現。

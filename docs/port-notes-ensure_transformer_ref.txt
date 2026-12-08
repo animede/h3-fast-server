@@ -1,0 +1,168 @@
+    def _ensure_transformer_ref(self, progress: ProgressState | None = None):
+        """Load the transformer_ref (66GB bf16, or ~34GB int8-quantized -- see
+        `H3_TRANSFORMER_QUANT`) to GPU, onto the ref2va pipe shell.
+
+        bf16 mode: `transformer` and `transformer_ref` are each ~66.3GB and cannot
+        coexist in this card's ~96GB (same one-big-model-at-a-time constraint the
+        t2va/fl2va path already enforces between TE and transformer, in `none` TE mode).
+        Callers must go through `_switch_to_variant("ref2va")` rather than calling this
+        directly, so the t2va transformer is freed first when it is the one resident --
+        this method itself only handles the transformer_ref side of that swap.
+
+        int8 mode (`H3_TRANSFORMER_BOTH_RESIDENT`): both transformers fit at once
+        (~34GB each), so `transformer` is left alone here -- this is called directly by
+        `generate_ref2va()` without going through `_switch_to_variant`/
+        `_free_other_variant_transformer` in that mode (see those methods' docstrings).
+
+        int8 quantization uses the exact same recipe as `_ensure_transformer` (same
+        model class/config, see `H3_INT8_MODULES_TO_NOT_CONVERT`'s comment).
+
+        `H3_LOWVRAM_GROUP`: delegates to `_ensure_transformer_ref_group` (CPU-resident
+        int8 + block-level group offload, mirroring `_ensure_transformer_group` exactly
+        but against `transformer_ref`/`self._pipe_ref`).
+        """
+        self._ensure_pipe_ref_shell()
+        if H3_LOWVRAM_GROUP:
+            self._ensure_transformer_ref_group(progress)
+            return
+        if self._transformer_ref_loaded:
+            # See `_ensure_transformer`'s matching comment: must update
+            # `_active_variant` even on the cached-return path, for int8 both-resident
+            # mode's `_switch_to_variant` early-return check.
+            self._active_variant = "ref2va"
+            return
+        if "ref" in self._pin_slots:
+            # H3_REF_PINNED: 退避中のモジュールを pinned H2D で復帰 (base 側と同型)。
+            # turbo LoRA ラップ・attention backend・FBC はモジュールに保持済み。
+            module, wrapped = self._pinned_restore("ref")
+            self._pipe_ref.transformer_ref = module
+            self._transformer_ref_loaded = True
+            self._turbo_lora_wrapped_ref = wrapped
+            self._active_variant = "ref2va"
+            interrupt_controller.check()
+            return
+        if progress:
+            progress.update(phase="loading_transformer", message="transformer_ref (ref2va) をロード中...")
+        t0 = time.time()
+        loaded_from_prequant = False
+        if H3_PRUNED:
+            # AdaLN-pruned 経路(core/pruned.py)。方式は H3_PRUNED_QUANT(既定 int8wo)。キャッシュ優先、無ければ bf16(CPU)-> 量子化 ->
+            # GPU 常駐で作って保存する(bf16 はキャッシュ対象外)。
+            spec = H3_PRUNED_QUANT_SPEC
+            logger.info(
+                "pruned transformer_ref: H3_PRUNED_QUANT=%s -> %s",
+                spec.name, spec.describe(H3_PRUNED_CONVROT_GROUP),
+            )
+            if spec.cacheable and H3_TRANSFORMER_PREQUANT and self._load_pruned_ref_from_prequant(
+                self._transformer_prequant_dir(is_ref=True), progress=progress
+            ):
+                loaded_from_prequant = True
+            else:
+                from core import pruned as pruned_mod
+
+                avail_ram = ram_gb()["avail_gb"]
+                if avail_ram < 45.0:
+                    raise RuntimeError(
+                        f"H3_PRUNED の初回ロードには bf16 重み ~40GB を CPU に置く必要が"
+                        f"ありますが、空きホストRAMが {avail_ram:.1f}GB しかありません "
+                        "(量子化方式ならキャッシュ作成後は不要になります)。"
+                    )
+                snapshot = pruned_mod.pruned_snapshot_dir(H3_PRUNED_REPO)
+                self._pipe_ref.transformer_ref = pruned_mod.load_pruned_ref_fresh(
+                    snapshot, DEVICE, H3_PRUNED_CONVROT_GROUP, quant=spec.name
+                )
+        elif H3_TRANSFORMER_QUANT == "int8":
+            # 量子化済みキャッシュがあればそこから読む (`_ensure_transformer` と同じ、
+            # H3_TRANSFORMER_PREQUANT の module docstring 参照)。
+            if H3_TRANSFORMER_PREQUANT and self._load_transformer_from_prequant(
+                self._transformer_prequant_dir(is_ref=True), is_ref=True, progress=progress
+            ):
+                loaded_from_prequant = True
+            else:
+                from diffusers import TorchAoConfig
+                from torchao.quantization import Int8WeightOnlyConfig
+
+                quant_config = TorchAoConfig(
+                    Int8WeightOnlyConfig(version=2, set_inductor_config=False),
+                    modules_to_not_convert=H3_INT8_MODULES_TO_NOT_CONVERT,
+                )
+                self._pipe_ref.load_components(
+                    names=["transformer_ref"],
+                    dtype=torch.bfloat16,
+                    quantization_config={"transformer_ref": quant_config},
+                    device_map={"transformer_ref": "cuda"},
+                    **_TRANSFORMER_HUB_KWARGS,
+                )
+        else:
+            self._pipe_ref.load_components(names=["transformer_ref"], dtype=torch.bfloat16, **_TRANSFORMER_HUB_KWARGS)
+            if getattr(self._pipe_ref, "transformer_ref", None) is not None:  # 失敗時は直下の明示チェックで報告
+                self._pipe_ref.transformer_ref.to(DEVICE)
+        # See `_ensure_transformer`'s matching check/comment: `load_components()` does
+        # not re-raise on a failed component load (e.g. CUDA OOM), it only logs a
+        # warning and leaves the attribute unset -- verify explicitly rather than let a
+        # `None` transformer_ref surface later as a confusing AttributeError.
+        if getattr(self._pipe_ref, "transformer_ref", None) is None:
+            raise RuntimeError(
+                "transformer_ref load failed (see the diffusers 'Failed to create "
+                "component transformer_ref' warning above for the underlying error, "
+                "often CUDA OOM) -- self._pipe_ref.transformer_ref is still None after "
+                "load_components()." + _TRANSFORMER_DOWNLOAD_HINT
+            )
+        # See `_ensure_transformer`'s matching save call: only on a fresh in-place
+        # quantize, and before turbo LoRA/attn backend/FBC/AdaLN precompute setup below.
+        # pruned は方式がキャッシュ対象のときだけ(bf16 はスナップショットがそのまま
+        # キャッシュなので保存しない)。
+        if H3_PRUNED:
+            cache_this_ref = H3_PRUNED_QUANT_SPEC.cacheable
+        else:
+            cache_this_ref = H3_TRANSFORMER_QUANT == "int8"
+        if cache_this_ref and H3_TRANSFORMER_PREQUANT and not loaded_from_prequant:
+            self._save_transformer_prequant(
+                self._transformer_prequant_dir(is_ref=True), self._pipe_ref.transformer_ref, is_ref=True
+            )
+        self._transformer_ref_loaded = True
+        self._active_variant = "ref2va"
+        if H3_PRUNED_COMPILE:
+            # キャッシュ保存より後・turbo LoRA wrap(遅延、初回 turbo リクエスト)より前。
+            import sys as _sys
+
+            from core import pruned as pruned_mod
+
+            pruned_mod.compile_convrot_layers(
+                self._pipe_ref.transformer_ref, _sys.modules["modeling_minimax_h3_pruned"]
+            )
+        if H3_ATTN_BACKEND:
+            self._pipe_ref.transformer_ref.set_attention_backend(H3_ATTN_BACKEND)
+            logger.info("transformer_ref attention backend set to %r", H3_ATTN_BACKEND)
+        if H3_CACHE == "fbc":
+            self._enable_fbc_ref()
+        if H3_ADALN_PRECOMP and H3_PRUNED:
+            logger.info(
+                "H3_ADALN_PRECOMP は H3_PRUNED=1 ではスキップします"
+                "(pruned は AdaLN 構造自体が別物で、精計算の対象が存在しない)"
+            )
+        if H3_ADALN_PRECOMP and not H3_PRUNED:
+            # Mirrors `_ensure_transformer`'s own arming call -- see that method's
+            # comment for the full rationale (re-arm on every fresh load, ordering vs
+            # FBC does not matter). `enable_adaln_precompute()`'s class-level monkeypatch
+            # of `MiniMaxH3LoopDenoiser.__call__` covers `MiniMaxH3Ref2VALoopDenoiser`
+            # too (same bound method by inheritance, neither subclass overrides
+            # `__call__` -- verified against this project's pinned diffusers commit), so
+            # calling `enable_adaln_precompute()` a second time here (already called once
+            # from `_ensure_transformer`, or will be from a future call) is safe: the
+            # class-patch half is a no-op on the second call (`_h3opt_patched` guard),
+            # only the per-instance `_h3opt_adaln_wanted = True` arming actually happens
+            # against this transformer_ref instance.
+            from core.adaln_precompute import enable_adaln_precompute
+
+            enable_adaln_precompute(self._pipe_ref.transformer_ref)
+        logger.info(
+            "transformer_ref loaded to GPU in %.1fs (quant=%s, adaln_precomp=%s). gpu=%s ram=%s",
+            time.time() - t0,
+            f"pruned/{H3_PRUNED_QUANT}" if H3_PRUNED else H3_TRANSFORMER_QUANT,
+            H3_ADALN_PRECOMP, gpu_mem_gb(), ram_gb(),
+        )
+        # フェーズ境界での中断チェック(loading_transformer)。
+        interrupt_controller.check()
+
+    def _enable_fbc_ref(self):
