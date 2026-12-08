@@ -20,14 +20,20 @@
   td, th { padding: 4px 6px; border-bottom: 1px solid #243052; text-align: left; }
   .ok { color: #7ee787; } .ng { color: #ff7b72; } .run { color: #ffd866; }
   #log { font-size: 12px; color: #aab4cc; white-space: pre-wrap; }
+  .drop { padding: 12px; border: 1px dashed #516785; border-radius: 10px; background: #0a1220; cursor: pointer; }
+  .drop.over { border-color: #2f6df6; background: #13214a; }
+  .drop input { display: none; }
+  .drop .name { color: #e8ecf5; font-size: 13px; }
 </style>
 </head>
 <body>
 <main>
   <h1>h3-fast-engine demo — 参照画像 + 音声 → 口の合った動画(352×640、1 本数秒)</h1>
   <form id="f">
-    <label>参照画像(1 枚)<input type="file" name="image" accept="image/*" required></label>
-    <label>音声ファイル(wav / mp3。無ければ下の文章を TTS)<input type="file" name="audio" accept="audio/*"></label>
+    <label class="drop" data-for="image">参照画像(1 枚)— ここにドロップ、またはクリックして選択
+      <input type="file" name="image" accept="image/*" required><span class="name"></span></label>
+    <label class="drop" data-for="audio">音声ファイル(wav / mp3)— ここにドロップ、またはクリック。無ければ下の文章を TTS
+      <input type="file" name="audio" accept="audio/*"><span class="name"></span></label>
     <label>文章(AivisSpeech で読み上げ)<textarea name="text" placeholder="音声ファイルが無いときに使います"></textarea></label>
     <div class="row">
       <label>キャンバス<select name="canvas"><option>352x640</option><option>640x352</option><option>416x768</option></select></label>
@@ -50,6 +56,26 @@
 const f = document.getElementById("f"), go = document.getElementById("go"), log = document.getElementById("log");
 const v = document.getElementById("v"), tb = document.querySelector("#t tbody");
 let timer = null, t0 = 0;
+// ファイル入力: ドラッグ & ドロップ(画面全体へのドロップは、画像なら参照、音声なら音声に振り分ける)
+function setFile(input, file) {
+  const dt = new DataTransfer(); dt.items.add(file); input.files = dt.files;
+  input.closest(".drop").querySelector(".name").textContent = `${file.name}(${(file.size / 1024).toFixed(0)} KB)`;
+}
+document.querySelectorAll(".drop").forEach(zone => {
+  const input = zone.querySelector("input");
+  input.addEventListener("change", () => { if (input.files[0]) setFile(input, input.files[0]); });
+  zone.addEventListener("dragover", e => { e.preventDefault(); zone.classList.add("over"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("over"));
+  zone.addEventListener("drop", e => { e.preventDefault(); zone.classList.remove("over"); const fl = e.dataTransfer.files[0]; if (fl) setFile(input, fl); });
+});
+document.addEventListener("dragover", e => e.preventDefault());
+document.addEventListener("drop", e => {
+  e.preventDefault();
+  for (const fl of e.dataTransfer.files) {
+    if (fl.type.startsWith("image/")) setFile(f.image, fl);
+    else if (fl.type.startsWith("audio/") || /\.(wav|mp3|m4a|ogg|flac)$/i.test(fl.name)) setFile(f.audio, fl);
+  }
+});
 f.addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(f);
