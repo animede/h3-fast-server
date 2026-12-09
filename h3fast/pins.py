@@ -77,18 +77,59 @@ def _build_frame0_pin_latents(pipe, state) -> None:
             key = _key(last_image, "last22")
             hit = key in _PIN_LATENT_CACHE
             if not hit:
-                static = _pixels(last_image).repeat(1, 1, 22, 1, 1)
-                _PIN_LATENT_CACHE[key] = encode_vae_condition(vae, static, pipe.pixel_mean, pipe.pixel_std,
-                                                              pipe.keyframe_encode_seed)
+                _PIN_LATENT_CACHE[key] = _encode_static_last_latents(vae, _pixels(last_image), pipe.pixel_mean, pipe.pixel_std,
+                                                                     pipe.keyframe_encode_seed)
             lat = _PIN_LATENT_CACHE[key]
             # H3_LAST_PIN_LATENTS: 末尾から何個の潜在を固定するか(1 = 末尾 4 コマ、2 = 末尾ブロック 5 コマ)。
             # 1 個だと VAE のブロック途中で生成部分とぶつかり、末尾 3〜5 コマに格子状の乱れと急変が出た(15.30)。
             keep = max(1, int(os.environ.get("H3_LAST_PIN_LATENTS", "2")))
             _FRAME0_TL.last_latents = lat[:, :, -keep:].contiguous()
-            logger.info("last_frame pin: static 22f latents %s (%s), using the last %d", tuple(lat.shape),
-                        "cache hit" if hit else "encoded", keep)
+            logger.info("last_frame pin: static latents %s (%s, %s), using the last %d", tuple(lat.shape),
+                        "cache hit" if hit else "encoded", LAST_PIN_ENCODE, keep)
     while len(_PIN_LATENT_CACHE) > 8:
         _PIN_LATENT_CACHE.popitem(last=False)
+
+
+# 末尾固定の静止潜在の作り方。clip = 静止 5 コマをチャンクに詰めずに符号化(0.6s、+3GB @640×480)。exact = 5 コマを 17 コマのチャンクに
+# 詰めて符号化(1.4s、+10GB。従来の「静止 22 コマの末尾 2 潜在」とビット一致)。
+LAST_PIN_ENCODE = os.environ.get("H3_LAST_PIN_ENCODE", "clip").strip() or "clip"
+_LAST_PIN_TEMP_GB = {"clip": 3.1, "exact": 10.3}   # 640×480 での一時メモリの実測。画素数に比例
+LAST_PIN_PARK_GB = float(os.environ.get("H3_LAST_PIN_PARK_GB", "6"))   # 一時メモリの見積りがこれを超えるときだけ transformer_ref を退避
+
+
+def _encode_static_last_latents(vae, pixels1: torch.Tensor, pixel_mean, pixel_std, encode_seed: int) -> torch.Tensor:
+    """静止画の末尾固定用の潜在 2 つ(時間方向に 4 コマを圧縮した潜在の分布に合わせる)。
+
+    従来は静止 22 コマ(17+5)を符号化して末尾 2 潜在を取っていた(640×480 で 2.9s、一時 +10GB → transformer_ref の退避 0.4s も要った)。
+    VAE の符号化は 17 コマのチャンクごとに独立(`_encode` は 17 の倍数に末尾コマの繰り返しで詰め、チャンクごとに `_encode_clip`)なので、
+    静止 22 コマの末尾 2 潜在 = 静止 5 コマを 17 に詰めた先頭 2 潜在(ビット一致、`scripts/probe_last_pin.py`)。
+    - exact: その 5 コマ(→17)の符号化。1.4s、+10GB。
+    - clip(既定): 5 コマをチャンクに詰めずに `_encode_clip` へ。0.6s、+3GB。チャンク内の正規化の統計が 17 コマ分と少し違い、潜在の差は
+      最大 1%・平均 0.02%(|z| 比)。posterior のサンプルノイズ(平均 2.5%)より 2 桁小さい。
+    posterior のノイズは従来と同じ乱数位置(7 潜在の形で引いた末尾 2)を使うので、exact は従来の値とビット一致する。
+    戻り値は encode_vae_condition と同じ正規化済み float32 CPU テンソル (1, C, 2, h, w)。"""
+    from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+
+    latents_mean = torch.tensor(vae.config.latents_mean).view(1, -1, 1, 1, 1)
+    latents_std = torch.tensor(vae.config.latents_std).view(1, -1, 1, 1, 1)
+    mean = torch.tensor(pixel_mean, device=pixels1.device).view(1, -1, 1, 1, 1)
+    std = torch.tensor(pixel_std, device=pixels1.device).view(1, -1, 1, 1, 1)
+    x = (pixels1.to(torch.float32).div(255.0) - mean) / std
+    x = x.repeat(1, 1, 5, 1, 1)
+    with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=x.is_cuda):
+        if LAST_PIN_ENCODE == "exact":
+            moments = vae._encode(x)                   # 17 に詰めて符号化、token_drop で 2 潜在
+        else:
+            moments = vae._encode_clip(x)              # 詰めずに符号化 → 2 潜在
+    # 乱数は従来(7 潜在の形)と同じ位置・同じ dtype(autocast 下の fp16)で引く: 先頭 5 潜在分はダミー(値は使わない)
+    moments7 = torch.cat([moments[:, :, :1].expand(-1, -1, 5, -1, -1), moments], dim=2)
+    z7 = DiagonalGaussianDistribution(moments7).sample(generator=torch.Generator().manual_seed(encode_seed))
+    latents = z7[:, :, -2:].to(torch.float16).float().cpu()
+    return (latents - latents_mean) / latents_std
+
+
+def _last_pin_temp_gb(width: int, height: int) -> float:
+    return _LAST_PIN_TEMP_GB.get(LAST_PIN_ENCODE, 10.3) * (width * height) / (640 * 480)
 
 
 def _pins_need_encode(state) -> bool:
@@ -104,14 +145,16 @@ def _pins_need_encode(state) -> bool:
 
 
 def _last_pin_needs_encode(state) -> bool:
-    """末尾固定の静止 22 コマ符号化がキャッシュに無いか(この符号化は VAE の時間方向処理で一時的に 7〜9.5GiB 要る)。"""
+    """末尾固定の静止潜在の符号化がキャッシュに無く、かつその一時メモリの見積り(clip: 640×480 で 3.1GB、画素数に比例)が
+    H3_LAST_PIN_PARK_GB(既定 6)を超えるか。True のとき engine は符号化の間 transformer_ref を退避する(0.4s)。"""
     import hashlib
 
     img = getattr(_FRAME0_TL, "last_image", None)
     if img is None:
         return False
-    key = ("last22", int(state.get("width")), int(state.get("height")), hashlib.md5(img.tobytes()).hexdigest(), img.size)
-    return key not in _PIN_LATENT_CACHE
+    w, h = int(state.get("width")), int(state.get("height"))
+    key = ("last22", w, h, hashlib.md5(img.tobytes()).hexdigest(), img.size)
+    return key not in _PIN_LATENT_CACHE and _last_pin_temp_gb(w, h) > LAST_PIN_PARK_GB
 
 
 def _apply_frame0_pin(pipe, state) -> None:

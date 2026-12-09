@@ -72,6 +72,8 @@ class FastEngine:
         pipe.load_components(names=["tokenizer", "processor"])
         pipe.text_encoder = te
         te_stream._apply_te_diet(te)
+        if os.getenv("H3_TE_PATCH_LINEAR", "1") == "1":
+            te_stream._patch_embed_as_linear(te)   # vision tower の patch_embed(bf16 Conv3d の素朴経路 7〜14s)→ Linear 0.1ms
         pinned = te_stream.apply_te_stream(te, window=p.te_stream_window, min_free_ram_gb=10.0)
         t_te = time.time(); logger.info("text_encoder resident (diet + stream %.2fGiB pinned, %.1fs). %s", pinned, t_te - t_vae, _gpu())
         # transformer_ref(NVFP4 キャッシュ)→ turbo LoRA → attention backend → ブロック compile
@@ -224,8 +226,10 @@ class FastEngine:
         references = [MiniMaxH3ImageReference.from_file(str(image)), MiniMaxH3AudioReference.from_file(str(audio))]
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock:
+            timings["queue_wait_s"] = round(time.time() - t_start, 3)   # 前の本を待った時間(符号化の時間に混ぜない)
             self._before_denoise()
             timings["switch_s"] = round(self._use_variant("ref"), 3)
+            t_enc = time.time()
             state = PipelineState()
             for k, v in (("prompt", prompt), ("references", references), ("height", height), ("width", width),
                          ("num_frames", num_frames), ("generator", torch.Generator(device="cpu").manual_seed(seed)),
@@ -247,7 +251,7 @@ class FastEngine:
                 prompt_embeds, text_token_tags = enc
                 P._prompt_embeds_cache_put(key, prompt_embeds, text_token_tags)
             state.set("prompt_embeds", prompt_embeds); state.set("text_token_tags", text_token_tags)
-            timings["text_encode_s"] = round(time.time() - t_start, 3); mark("text_encode")
+            timings["text_encode_s"] = round(time.time() - t_enc, 3); mark("text_encode")   # 設定 + 参照プレフィックス + 継続(キャッシュ命中なら数十 ms)
             # 参照の符号化(latent cache)、先頭・末尾固定の符号化、音声の固定
             t1 = time.time()
             state = self._encode_window(state, first_frame, last_frame); mark("encode_window")
@@ -386,6 +390,7 @@ class FastEngine:
 
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock, torch.no_grad():
+            timings["queue_wait_s"] = round(time.time() - t_start, 3)
             self._before_denoise()
             timings["switch_s"] = round(self._use_variant("base"), 3)
             state = PipelineState()

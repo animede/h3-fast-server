@@ -264,3 +264,35 @@ def _apply_te_diet(text_encoder) -> float:
         "[H3_TE_DIET] lm_head released + embed_tokens -> CPU bridge: %.2fGiB freed from GPU", freed_gib
     )
     return freed_gib
+
+
+def _patch_embed_as_linear(text_encoder) -> bool:
+    """TE(Qwen3-VL)の vision tower の patch_embed(Conv3d、kernel = stride = (2,16,16)、3 → 1152ch)を等価な Linear に置き換える。
+
+    bf16 の Conv3d はこの形だと cuDNN に乗らず(無効にしても同じ時間)、PyTorch の素朴な経路に落ちて 2304 パッチで 7.5〜14s かかる
+    (2026-12-09 実測。ref2va の参照プレフィックス符号化 10.7s のほぼ全部)。stride = kernel の畳み込みは、入力をパッチごとに
+    (C·T·P·P) に並べた行列と、重みを (out, C·T·P·P) に並べた行列の積そのものなので、Linear で bit 同等(bf16 の丸め 1 ulp 以内、
+    平均差 5e-8)かつ 0.1ms。processor の pixel_values はすでに (N, C·T·P·P) の並びで来る(元の forward が view(-1, C, T, P, P) する)。
+    冪等。戻り値: 置き換えたか。"""
+    visual = getattr(getattr(text_encoder, "model", None), "visual", None)
+    pe = getattr(visual, "patch_embed", None)
+    proj = getattr(pe, "proj", None)
+    if proj is None or getattr(pe, "_h3_linear_patch", False):
+        return False
+    if not isinstance(proj, torch.nn.Conv3d) or tuple(proj.kernel_size) != tuple(proj.stride) or any(proj.padding) or proj.dilation != (1, 1, 1):
+        logger.warning("[H3_TE_PATCH_LINEAR] patch_embed が想定の Conv3d(kernel = stride、padding 0)ではないので置き換えない: %s", proj)
+        return False
+    out_dim = proj.weight.shape[0]
+    in_dim = proj.weight[0].numel()
+    pe._h3_linear_w = proj.weight.detach().reshape(out_dim, in_dim)
+    pe._h3_linear_b = None if proj.bias is None else proj.bias.detach()
+
+    def _linear_forward(hidden_states: torch.Tensor) -> torch.Tensor:
+        w = pe._h3_linear_w
+        return torch.nn.functional.linear(hidden_states.reshape(-1, in_dim).to(w.dtype), w, pe._h3_linear_b)
+
+    pe.forward = _linear_forward
+    pe._h3_linear_patch = True
+    logger.info("[H3_TE_PATCH_LINEAR] vision patch_embed Conv3d%s -> Linear(%d, %d)(素朴な bf16 Conv3d の 7〜14s を回避)",
+                tuple(proj.kernel_size), in_dim, out_dim)
+    return True

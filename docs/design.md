@@ -254,3 +254,41 @@ H3 は幅・高さとも 32 の倍数のみ(432 は不可)。7.25s・評価 4 �
   載らない(定常の生成は 28.5GB で載る)。対策の候補: (1) 同じ GPU・同じ版で作った `~/.quack/cache` を配布物に同梱する(鍵は GEMM の
   大きさと版・GPU)、(2) 32GB 機のプリセットは初回だけ小さい級で作る、(3) quack の自動調整の一時メモリを減らす(未調査)。
   暖機スクリプトは組ごとの `build_peak_gb` を記録するようにした(次回から組ごとの値が出る)。
+
+### ref2va の符号化の短縮: TE の vision tower の patch_embed(2026-12-09 夕)
+- 計測の切り分け: `text_encode_s` は gen_lock の待ちを含んでいた(2 本目 13.7s は待ち)。`queue_wait_s` を分けた。
+  本当の符号化は「参照プレフィックス 781 トークンで 10.7s」(`single ref-prefix cache MISS`)。参照画像が同じなら prefix cache が効き、
+  プロンプト + 参照が同じなら prompt_embeds cache で 0 になる。
+- 内訳(`scripts/probe_te_prefix.py`、TE だけを engine と同じ手順で作る): processor 0.01s、**vision tower 7.3〜7.6s**、LM 51 層の計算 0.15s、
+  ストリーム(pinned → GPU、窓 2)の上乗せ 0.3s(窓 8 でも全層 GPU でも同じ)。つまり LM のストリームは律速ではない。
+- vision tower の中身(`scripts/probe_te_vision2.py`、cProfile + 部品ごとの時間): **patch_embed(Conv3d、kernel = stride = (2,16,16)、
+  3 → 1152ch)1 回で 7.5〜14s**、ブロック 27 段は合計 0.03s。bf16 の Conv3d はこの形だと cuDNN に乗らず(cuDNN を無効にしても同じ時間)、
+  PyTorch の素朴な経路に落ちている(fp32 なら 0.6ms、channels_last_3d の bf16 なら 1ms)。
+- 対策(`te_stream._patch_embed_as_linear`、`H3_TE_PATCH_LINEAR=1` 既定): stride = kernel の畳み込みはパッチ行列 × 重み行列そのものなので、
+  重みを (1152, 1536) に並べ替えた Linear に置き換える。0.1ms。出力は bf16 の丸め 1 ulp 以内(最大差 0.016、平均 5e-8)。
+- 等価性(`scripts/probe_te_patch_equiv.py`): 参照プレフィックスの埋め込み hidden[50] は conv と linear で平均差 0.20(|h| 平均 1.76)、
+  トークンごとの cos の中央値 0.9994・最小 0.73。ただし **conv(bf16)と conv(fp32 → bf16)の差もまったく同じ大きさ**(平均差 0.21、
+  cos 中央値 0.9993・最小 0.73)なので、これは Qwen3-VL が bf16 の丸めに元々敏感なだけで、Linear 固有の誤差ではない。
+  同じ素材・同じ seed の動画は見た目同等(フレーム一致ではない: PSNR 平均 21dB。拡散が 1 ulp の違いを別の揺れにする)。
+- 結果(デモ、640×480 × 14.3s の WAV、参照画像を変えて prefix cache 未命中): **prefix 10.7s → 0.4s**、`text_encode_s` 11.7 → 1.1〜1.2s、
+  1 本 34.4 → 20.5〜24.1s。warmup の 1069 トークンも 14.7 → 0.7s。
+- 残りの内訳(14.3s の ref2va 1 本 20.5s): denoise 11.3s(評価 2 回・345 コマ)、**prepare 4.9s**(参照 + 先頭固定の VAE 符号化 1.5s、
+  末尾固定の静止 22 コマ符号化 2.9s(画像が変わったとき。同じ画像ならキャッシュ)、transformer_ref の退避/復帰 0.4s)、decode 1.8s、
+  mux 0.9s、切替 0.4s。次に削るなら末尾固定の 22 コマ符号化(コマ数を減らすか、固定を任意指定にする)。
+
+### 末尾固定の符号化を削る(2026-12-09 夕)
+- 従来: 末尾固定(`last_frame`)は指定画像の静止 22 コマ(17+5)を video VAE で符号化し末尾 2 潜在を使っていた(640×480 で 2.9s、
+  一時 +10GB → その間 transformer_ref を退避 0.4s)。
+- VAE の符号化は 17 コマのチャンクごとに独立(`_encode` は 17 の倍数に末尾コマの繰り返しで詰め、チャンクごとに `_encode_clip`、
+  `token_drop=3`)。静止画なら全チャンクが同じ入力なので、**22 コマの末尾 2 潜在 = 静止 5 コマ(17 に詰める)の先頭 2 潜在**(ビット一致、
+  `scripts/probe_last_pin.py`)。さらに 5 コマを詰めずに `_encode_clip` へ通すと 0.6s・+3GB(チャンク内の正規化の統計が違い、潜在の差は
+  最大 1%・平均 0.02%。posterior のサンプルノイズ(平均 2.5%)より 2 桁小さい)。
+- 実装 `pins._encode_static_last_latents`: `H3_LAST_PIN_ENCODE=clip`(既定、0.6s・+3GB)/ `exact`(5 → 17 に詰める、1.4s・+10GB、従来と
+  平均差 5e-6)。posterior のノイズは従来と同じ位置・同じ dtype(autocast の fp16。float32 にすると乱数列が変わる)で引く。
+  transformer_ref の退避は一時メモリの見積り(clip: 3.1GB × 画素数/(640×480))が `H3_LAST_PIN_PARK_GB`(既定 6)を超えるときだけ
+  (640×480 / 768×448 は退避なし、1024×576 以上は退避)。
+- 結果(デモ、参照画像を変えてキャッシュ未命中): 640×480 × 14.3s の ref2va 1 本 **prepare 4.9 → 2.2s、全体 24.1 → 21.3s**(符号化の窓 2.0s =
+  VAE の復帰 + 参照 + 先頭 + 末尾)。1280×704 × 7.2s(退避あり)は符号化の窓 2.5s、ピーク 19.0GB。動画は見た目同等(同 seed でもフレームは
+  一致しない: 固定潜在が僅かに変わると拡散の揺れが変わる。PSNR 平均 19.8dB)。
+- 14.3s の ref2va 1 本 21.3s の内訳: denoise 11.3s、decode 1.7s(+ 形が変わったときの Sol 作り直し 3.2s)、prepare 2.2s、符号化 1.2s、
+  mux 1.2s、切替 0.4s。残りの大物は denoise(345 コマ × 評価 2 回)だけ。
