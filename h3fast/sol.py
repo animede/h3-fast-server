@@ -46,6 +46,13 @@ H3_SOL_REF_BF16 = os.environ.get("H3_SOL_REF_BF16", "0").strip() == "1"
 H3_SOL_DECODE_PARK = os.environ.get("H3_SOL_DECODE_PARK", "0").strip() == "1"
 
 
+# H3_SOL_SHARE_WEIGHTS=1 (2026-12-09, fast エンジン用): 最初の実行体を構築したら、本体の attention/FF の重みの .data を
+# 実行体が持つ bf16 テンソルへ差し替えて GPU に常駐させる(fp32 6.5GB の本体は捨てる。残る本体固有分は 0.03GB)。
+# 以後の形違いの再構築は本体の転送もコピーもなしで作業領域だけ作る(ピーク 31.2 → 約 24GB、再構築 1.0〜1.4s)。
+# 本体の forward(参照エンジン経路)はこの後は使えないので、形は固定プロファイルの範囲に限ること。
+H3_SOL_SHARE_WEIGHTS = os.environ.get("H3_SOL_SHARE_WEIGHTS", "0").strip() == "1"
+
+
 # H3_DECODE_VAE=light (2026-10-05, probe, 既定なし=標準 VAE): decode 専用コピーの video VAE を
 # LynnReal の蒸留版 light VAE (`stdstu123/LynnReal-Onmi-light-vae`: encoder は H3 公式と同一、
 # decoder だけ 36→26 層。latent の channel/mean/std/圧縮率は公式と同一) に差し替える。
@@ -122,7 +129,10 @@ class _SolDecodeVAE:
             # デコードのときだけ GPU へ非同期転送する。戻しは参照の差し替えだけ(書き戻しなし)。
             self._park_to_pinned()
             logger.info("Sol: ref engine model parked in pinned host memory (decode transfers it on demand)")
-        if H3_SOL_ENGINE == "fast" and H3_SOL_REF_OFFLOAD and self._dec._engines:
+        self._weights_shared = False
+        if H3_SOL_ENGINE == "fast" and H3_SOL_SHARE_WEIGHTS and self._dec._engines:
+            self._share_engine_weights()
+        elif H3_SOL_ENGINE == "fast" and H3_SOL_REF_OFFLOAD and self._dec._engines:
             # fast 実行体は構築時に重みを bf16 で自前コピーし(lw / _A / _whead_bf)、推論では本体の重みを読まない。
             # 構築が済んだら fp32 本体(6.5GB)を CPU へ降ろし、本体が要る ref エンジン経路(_run)の時だけ戻す。
             a0 = torch.cuda.memory_allocated(device)
@@ -144,18 +154,62 @@ class _SolDecodeVAE:
         (実行体の形を固定して再構築を避ける)。戻り値: (z, 実フレーム数 or None)。"""
         z = ((x.float() - self._mean) / self._std).permute(0, 2, 1, 3, 4).contiguous()
         T = z.shape[1]
-        if H3_SOL_ENGINE == "fast" and H3_SOL_PAD_T and T > H3_SOL_PAD_T:
+        pad_t = self._pad_t_for(T)
+        if H3_SOL_ENGINE == "fast" and pad_t and T > pad_t:
             # 固定長より長いクリップ(長文で 7.29s 超)は新しい形の JIT(30s 超)を踏まないよう参照エンジンで復号する。
-            logger.info("Sol: T=%d > H3_SOL_PAD_T=%d -> ref engine for this clip", T, H3_SOL_PAD_T)
+            logger.info("Sol: T=%d > pad_t=%d -> ref engine for this clip", T, pad_t)
             return z, -1
-        if H3_SOL_PAD_T > T:
+        if pad_t > T:
             full = (T // 5) * 5
             last_block = z[:, full - 5:full] if full >= 5 else z[:, :T]
-            reps = -(-(H3_SOL_PAD_T - T) // last_block.shape[1])
-            pad = last_block.repeat(1, reps, 1, 1, 1)[:, : H3_SOL_PAD_T - T]
+            reps = -(-(pad_t - T) // last_block.shape[1])
+            pad = last_block.repeat(1, reps, 1, 1, 1)[:, : pad_t - T]
             z = torch.cat([z, pad], dim=1).contiguous()
             return z, self._frames_of(T)
         return z, None
+
+    def _pad_t_for(self, T: int) -> int:
+        """潜在 T 個のクリップを詰める固定長。`pad_classes`(h3fast の長さの級、昇順)があれば T 以上の最小の級、
+        無ければ H3_SOL_PAD_T(単一の固定長、移植元の挙動)。級に収まらなければ 0(= 詰めない)。"""
+        classes = getattr(self, "pad_classes", None)
+        if classes:
+            for c in classes:
+                if c >= T:
+                    return c
+            return 0
+        return H3_SOL_PAD_T
+
+    # ---- 作業領域の解放と再確保(vram_timeshare): denoise の間は Sol のバッファ(352×640 で 4.6GB、1024 で 12GB)を持たない ----
+    _WS_ATTRS = ("z_in", "x", "h", "qkv", "qo", "obuf", "ybuf", "abuf", "hsplit", "G", "kp", "vp", "kgp", "vgp")
+
+    def release_workspace(self) -> float:
+        """常駐の実行体のバッファを解放する(重み・幾何テーブル・カーネルは残す)。再確保は torch.zeros だけ(数十 ms)。"""
+        t0 = time.time(); freed = 0
+        for eng in self._dec._engines.values():
+            if getattr(eng, "_ws_spec", None):
+                continue
+            spec = {}
+            for name in self._WS_ATTRS:
+                t = getattr(eng, name, None)
+                if isinstance(t, torch.Tensor):
+                    spec[name] = (tuple(t.shape), t.dtype); freed += t.numel() * t.element_size(); setattr(eng, name, None)
+            eng._hln = None; eng._zt = None   # _step が None なら作り直す(NonCausalFast3)
+            eng._ws_spec = spec
+        if freed:
+            torch.cuda.synchronize(self._device); torch.cuda.empty_cache()
+            logger.debug("Sol: workspace released (%.2f GB, %.3fs)", freed / 1e9, time.time() - t0)
+        return freed / 1e9
+
+    def acquire_workspace(self) -> float:
+        t0 = time.time()
+        for eng in self._dec._engines.values():
+            spec = getattr(eng, "_ws_spec", None)
+            if not spec:
+                continue
+            for name, (shape, dtype) in spec.items():
+                setattr(eng, name, torch.zeros(shape, dtype=dtype, device=self._device))
+            eng._ws_spec = None
+        return time.time() - t0
 
     def to(self, device):
         return self
@@ -184,7 +238,45 @@ class _SolDecodeVAE:
         torch.cuda.empty_cache()
         self._ref_offloaded = True
 
+    def _share_engine_weights(self) -> None:
+        """本体(fp32 6.5GB)の attention/FF の重みを、構築済み実行体の bf16 テンソルへ差し替える(H3_SOL_SHARE_WEIGHTS=1)。
+        NonCausalFast の構築は `.detach().to(BF16).contiguous()` で重みを取るので、差し替え後は同じテンソルが返り
+        コピーも転送も起きない。w1/b1 は実行体側が interleave(gate/up 交互)した並びなので、本体にもその並びを持たせ、
+        kernels._interleave をそのテンソルだけ素通りさせる。出力は fp32 本体から構築したときとビット一致
+        (scripts/probe_sol_rebuild.py、2026-12-09)。本体の forward はこの後は使えない(_run は例外)。"""
+        from sol_h3_vae import fast_base, kernels
+
+        eng = next(iter(self._dec._engines.values()))
+        model = self._dec.model
+        a0 = torch.cuda.memory_allocated(self._device)
+        shared_interleaved = getattr(kernels, "_h3fast_interleaved_ptrs", None)
+        if shared_interleaved is None:
+            shared_interleaved = kernels._h3fast_interleaved_ptrs = set()
+            _orig = kernels._interleave
+
+            def _interleave_passthrough(w):
+                if w.is_cuda and w.data_ptr() in kernels._h3fast_interleaved_ptrs:
+                    return w.contiguous()
+                return _orig(w)
+
+            kernels._interleave = _interleave_passthrough
+            fast_base._interleave = _interleave_passthrough  # from-import 済みの参照も差し替える
+        for blk, lw in zip(model.blocks, eng.lw):
+            blk.attn.to_qkv.weight.data = lw["wqkv"]; blk.attn.to_qkv.bias.data = lw["bqkv"]
+            blk.attn.to_out.weight.data = lw["wo"]; blk.attn.to_out.bias.data = lw["bo"]
+            blk.ff.w2.weight.data = lw["w2"]; blk.ff.w2.bias.data = lw["b2"]
+            blk.ff.w1.weight.data = lw["w1"]; blk.ff.w1.bias.data = lw["b1"]
+            shared_interleaved.add(lw["w1"].data_ptr()); shared_interleaved.add(lw["b1"].data_ptr())
+        torch.cuda.synchronize(self._device)
+        torch.cuda.empty_cache()
+        self._weights_shared = True
+        logger.info("Sol: model block weights now share the fast engine's bf16 tensors (GPU allocated %.2f -> %.2f GB); "
+                    "rebuilds need no transfer", a0 / 1e9, torch.cuda.memory_allocated(self._device) / 1e9)
+
     def _run(self, z):
+        if getattr(self, "_weights_shared", False):
+            raise RuntimeError("Sol: 参照エンジン経路は H3_SOL_SHARE_WEIGHTS=1 では使えない(本体の重みは実行体の並びに差し替え済み)。"
+                               "形は固定プロファイルの範囲(T<=H3_SOL_PAD_T、構築済みの H,W)に限る")
         if not self._ref_offloaded:
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 return self._dec.model(z.float()).float()

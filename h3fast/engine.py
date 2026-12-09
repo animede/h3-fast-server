@@ -101,6 +101,7 @@ class FastEngine:
         # Sol(高速エンジン、事前構築、fp32 本体は構築後に CPU へ)
         self.sol = sol._SolDecodeVAE(pipe.vae.config, DEVICE)
         self.sol._runner = None
+        self.sol.pad_classes = tuple(t for _sec, t in p.length_classes)   # 長さの級(クリップの T 以上の最小の固定長に詰める)
         pins._install_last_pin_hook()
         self._vae_park = _PinnedPark("vae", pipe.vae)
         self._vae_park.park()   # 符号化の窓でだけ戻す(常駐 −4.85GiB)
@@ -127,31 +128,68 @@ class FastEngine:
         logger.info("variant -> %s (%.2fs). %s", variant, dt, _gpu())
         return dt
 
-    def _check_shape(self, width: int, height: int) -> None:
-        if (width, height) not in self.p.shapes:
-            raise ValueError(f"このプロファイルの形は {['x'.join(map(str, s)) for s in self.p.shapes]} です({width}x{height} は不可)")
+    def _check_shape(self, width: int, height: int, seconds: float) -> int:
+        """形・長さの検査。戻り値はこのクリップの Sol 固定長 T(長さの級)。"""
+        return C.check_shape(width, height, seconds, self.p)
 
-    def _ensure_sol_shape(self, width: int, height: int) -> float:
-        """Sol の高速実行体は 1 つ(7.8GB)だけ常駐。形が違えば古いものを捨ててから作り直す(fp32 本体 6.5GB を構築の間だけ GPU へ。
-        実測 ~2s、ピーク +6.5GB)。decode_lock の中で呼ぶ。"""
+    def _ensure_sol_shape(self, width: int, height: int, pad_t: int) -> float:
+        """Sol の高速実行体は 1 つだけ常駐。形 (T,H,W) が違えば古いものを捨ててから作り直す。decode_lock の中で呼ぶ。
+        H3_SOL_SHARE_WEIGHTS=1(既定)では本体の重みが実行体の bf16 と共有されているので、転送なしで作業領域だけ作る
+        (実測 1.0〜3.0s、ピークは常駐 +約 2GB。その形をこの機械で初めて使う時だけ Triton の自動調整で 40〜90s・一時 +3.5〜5GB)。
+        共有なしの旧経路は fp32 本体 6.5GB を構築の間だけ GPU へ戻す(ピーク +6.5GB)。"""
         dec = self.sol._dec
-        key = (self.p.sol_pad_t, height // 16, width // 16)
+        key = (pad_t, height // 16, width // 16)
         if key in dec._engines:
             return 0.0
         t0 = time.time()
+        shared = getattr(self.sol, "_weights_shared", False)
         while dec._engines:
             dec._engines.popitem(last=False)
         torch.cuda.synchronize(DEVICE); torch.cuda.empty_cache()
-        dec.model.to(DEVICE)
+        if not shared:
+            dec.model.to(DEVICE)
         try:
             with torch.inference_mode(False), torch.no_grad():
                 dec._get(*key)
                 dec.decode_rgb_uint8(torch.zeros(1, key[0], 24, key[1], key[2], device=DEVICE, dtype=torch.bfloat16))
         finally:
-            dec.model.to("cpu"); torch.cuda.synchronize(DEVICE); torch.cuda.empty_cache()
+            if not shared:
+                dec.model.to("cpu")
+            torch.cuda.synchronize(DEVICE); torch.cuda.empty_cache()
         dt = time.time() - t0
-        logger.info("Sol engine rebuilt for (T,H,W)=%s in %.2fs. %s", key, dt, _gpu())
+        logger.info("Sol engine rebuilt for (T,H,W)=%s in %.2fs (weights %s). %s", key, dt,
+                    "shared" if shared else "fp32 model moved in", _gpu())
         return dt
+
+    def prepare(self, width: int, height: int, seconds: float, park: bool = False) -> dict:
+        """形・長さを指定した時点で Sol の実行体を作っておく(A)。生成の最中には重ねない(gen_lock + decode_lock)。
+        transformer は warmup 後は動的形状で動くので、形ごとの再コンパイルは要らない(2026-12-09 実測: 768 / 1024 / 640 で再コンパイルなし)。
+        park=True は構築の間 transformer を pinned へ退避する(次の生成で 0.35s かけて戻る)。初めての形の自動調整は一時メモリが大きく
+        (1280×704 で常駐 +15GB、ピーク 38GB)、32GB 機ではこれなしに暖機できない。暖機スクリプト用。"""
+        pad_t = self._check_shape(width, height, seconds)
+        t0 = time.time()
+        with self.gen_lock, self.decode_lock, torch.no_grad():
+            if park and self.p.vram_timeshare:
+                self._park_transformer_for_decode()
+            dt = self._ensure_sol_shape(width, height, pad_t)
+        return {"width": width, "height": height, "seconds": seconds, "pad_t": pad_t, "sol_build_s": round(dt, 3),
+                "total_s": round(time.time() - t0, 3), "resident": (pad_t, height // 16, width // 16), **_gpu()}
+
+    # ---- vram_timeshare(B): denoise と decode で VRAM を時間で分ける ----
+    def _before_denoise(self) -> None:
+        """クリップの最初(transformer の復帰・文章の符号化の前)に Sol の作業領域を解放する。前の本の decode が走っていれば
+        終わるまで待つ(重ね合わせは止まる)。"""
+        if self.p.vram_timeshare:
+            with self.decode_lock:
+                self.sol.release_workspace()
+
+    def _park_transformer_for_decode(self) -> None:
+        """decode の間 transformer(12.5〜13GB)を pinned へ退避する。戻すのは次の本の _use_variant(0.4s)。"""
+        if not self.p.vram_timeshare or self._variant is None:
+            return
+        park = self._ref_park if self._variant == "ref" else self._base_park
+        park.park()
+        self._variant = None
 
     # ------------------------------------------------------------------ 生成
     def generate_ref2va(self, *, prompt: str, image: Path, audio: Path, seconds: float, seed: int, out: Path,
@@ -175,7 +213,7 @@ class FastEngine:
         p, pipe = self.p, self.pipe
         steps = steps or p.steps
         width, height = width or p.width, height or p.height
-        self._check_shape(width, height)
+        pad_t = self._check_shape(width, height, seconds)
         t_start = time.time(); timings: dict = {}
         phase_peaks: dict[str, float] = {}
 
@@ -186,6 +224,7 @@ class FastEngine:
         references = [MiniMaxH3ImageReference.from_file(str(image)), MiniMaxH3AudioReference.from_file(str(audio))]
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock:
+            self._before_denoise()
             timings["switch_s"] = round(self._use_variant("ref"), 3)
             state = PipelineState()
             for k, v in (("prompt", prompt), ("references", references), ("height", height), ("width", width),
@@ -290,13 +329,16 @@ class FastEngine:
             lat, alat = state.get("latents"), state.get("audio_latents")
             mark("denoise")
             state = None
-        # デコード(別ロック: 次の本の denoise と重なる)と書き出し
-        with self.decode_lock, torch.no_grad():
-            t3 = time.time()
-            timings["sol_rebuild_s"] = round(self._ensure_sol_shape(width, height), 3)
-            frames_uint8, audio_np = self._decode(lat, alat)
-            timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
-            del lat, alat
+            # デコード(別ロック。vram_timeshare なら transformer を退避し作業領域を確保してから。重ね合わせは次の本の
+            # _before_denoise が待つ)と書き出し
+            with self.decode_lock, torch.no_grad():
+                t3 = time.time()
+                self._park_transformer_for_decode()
+                timings["sol_rebuild_s"] = round(self._ensure_sol_shape(width, height, pad_t), 3)
+                self.sol.acquire_workspace()
+                frames_uint8, audio_np = self._decode(lat, alat)
+                timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
+                del lat, alat
         t4 = time.time()
         mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf)
         timings["mux_s"] = round(time.time() - t4, 3)
@@ -334,7 +376,7 @@ class FastEngine:
         p, pipe = self.p, self.pipe
         steps = steps or p.t2va_steps
         width, height = width or p.width, height or p.height
-        self._check_shape(width, height)
+        pad_t = self._check_shape(width, height, seconds)
         t_start = time.time(); timings: dict = {}
         phase_peaks: dict[str, float] = {}
 
@@ -344,6 +386,7 @@ class FastEngine:
 
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock, torch.no_grad():
+            self._before_denoise()
             timings["switch_s"] = round(self._use_variant("base"), 3)
             state = PipelineState()
             for k, v in (("prompt", prompt), ("height", height), ("width", width), ("num_frames", num_frames),
@@ -372,12 +415,14 @@ class FastEngine:
             lat, alat = state.get("latents"), state.get("audio_latents")
             mark("denoise")
             state = None
-        with self.decode_lock, torch.no_grad():
-            t3 = time.time()
-            timings["sol_rebuild_s"] = round(self._ensure_sol_shape(width, height), 3)
-            frames_uint8, audio_np = self._decode(lat, alat)
-            timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
-            del lat, alat
+            with self.decode_lock, torch.no_grad():
+                t3 = time.time()
+                self._park_transformer_for_decode()
+                timings["sol_rebuild_s"] = round(self._ensure_sol_shape(width, height, pad_t), 3)
+                self.sol.acquire_workspace()
+                frames_uint8, audio_np = self._decode(lat, alat)
+                timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
+                del lat, alat
         t4 = time.time()
         mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf)
         timings["mux_s"] = round(time.time() - t4, 3)

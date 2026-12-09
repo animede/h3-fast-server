@@ -24,21 +24,24 @@
   .drop.over { border-color: #2f6df6; background: #13214a; }
   .drop input { display: none; }
   .drop .name { color: #e8ecf5; font-size: 13px; }
+.muted{color:#888;font-size:0.9em}
 </style>
 </head>
 <body>
 <main>
-  <h1>h3-fast-engine demo — MiniMax-H3 を常駐させて 1 本数秒(352×640 / 640×352、7.29 秒まで)</h1>
+  <h1>h3-fast-engine demo — MiniMax-H3 を常駐させて 1 本数秒(形は 32 の倍数で自由、t2va は 14.37 秒まで)</h1>
   <form id="f">
     <div class="row">
       <label>モード<select name="mode"><option value="t2va">t2va: 文章 → 映像 + 音声</option><option value="ref2va">ref2va: 参照画像 + 音声 → 口の合った動画</option></select></label>
-      <label>キャンバス<select name="canvas"><option>352x640</option><option>640x352</option></select></label>
+      <label>画角<select name="preset"><option value="">自由入力 →</option></select></label>
+      <label>キャンバス<input name="canvas" list="canvases" value="352x640" style="width:90px"><datalist id="canvases"><option>352x640</option><option>640x352</option><option>448x768</option><option>768x448</option><option>576x1024</option><option>1024x576</option></datalist></label>
+      <span id="prep" class="muted"></span>
       <label>seed<input type="number" name="seed" value="1004" style="width:90px"></label>
       <label>評価回数<input type="number" name="steps" placeholder="既定" min="2" max="9" style="width:60px"></label>
     </div>
     <div class="t2va-only">
       <label>プロンプト(場面・動き・音)<textarea name="prompt" placeholder="A red vintage car drives along a coastal road at golden hour, camera follows from a low angle. Engine hum and ocean waves."></textarea></label>
-      <label>長さ(秒、7.29 まで)<input type="number" name="seconds" value="5" step="0.1" min="2.3" max="7.29" style="width:80px"></label>
+      <label>長さ(秒、14.37 まで。7.25 / 10 / 14.37 の級で Sol の固定長が変わる)<input type="number" name="seconds" value="5" step="0.1" min="2.3" max="14.37" style="width:80px"></label>
     </div>
     <div class="ref2va-only" hidden>
       <label class="drop" data-for="image">参照画像(1 枚)— ここにドロップ、またはクリックして選択
@@ -70,6 +73,37 @@ function syncMode() {
   f.querySelector(".t2va-only").hidden = !t2; f.querySelector(".ref2va-only").hidden = t2;
 }
 f.mode.addEventListener("change", syncMode); syncMode();
+// 形・長さを変えた時点で Sol の実行体を作っておく(/api/prepare)。初めての形は自動調整で 40〜90 秒かかる
+const prep = document.getElementById("prep");
+let prepTimer = null;
+async function prepare() {
+  const fd = new FormData(); fd.set("canvas", f.canvas.value); fd.set("seconds", f.seconds.value || "7.25");
+  prep.textContent = "準備中...";
+  const r = await fetch("/api/prepare", {method: "POST", body: fd});
+  if (!r.ok) { prep.textContent = "準備失敗: " + await r.text(); return; }
+  const j = await r.json();
+  prep.textContent = `準備済み ${j.width}x${j.height} T=${j.pad_t}(${j.sol_build_s.toFixed(1)}s)`;
+}
+function schedulePrepare() { clearTimeout(prepTimer); prepTimer = setTimeout(prepare, 600); }
+f.canvas.addEventListener("change", schedulePrepare); f.seconds.addEventListener("change", schedulePrepare);
+// 画角のプリセット(/api/presets): 選ぶとキャンバスに生成の形が入り、書き出しは配信サイズ(out)に拡縮される。予算外のものは選べない
+let presetMax = null;
+fetch("/api/presets").then(r => r.json()).then(list => {
+  for (const p of list) {
+    const o = document.createElement("option"); o.value = p.id;
+    const same = p.canvas === p.out;
+    o.textContent = `${p.aspect} ${p.long_edge}(${p.out}${same ? "" : "、生成 " + p.canvas}${p.max_seconds ? "、〜" + p.max_seconds + "s" : "、予算外"})`;
+    o.disabled = !p.max_seconds; o.dataset.canvas = p.canvas; o.dataset.max = p.max_seconds || "";
+    f.preset.appendChild(o);
+  }
+});
+f.preset.addEventListener("change", () => {
+  const o = f.preset.selectedOptions[0];
+  if (o && o.dataset.canvas) { f.canvas.value = o.dataset.canvas; presetMax = Number(o.dataset.max); if (Number(f.seconds.value) > presetMax) f.seconds.value = presetMax; }
+  else presetMax = null;
+  schedulePrepare();
+});
+f.canvas.addEventListener("input", () => { f.preset.value = ""; presetMax = null; });
 // ファイル入力: ドラッグ & ドロップ(画面全体へのドロップは、画像なら参照、音声なら音声に振り分ける)
 function setFile(input, file) {
   const dt = new DataTransfer(); dt.items.add(file); input.files = dt.files;

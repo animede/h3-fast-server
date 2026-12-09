@@ -12,6 +12,7 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 
+from h3fast import config as C
 from h3fast import workflow
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -20,7 +21,34 @@ DATA = Path(os.getenv("H3FAST_DATA_DIR", ROOT / "data"))
 DATA.mkdir(parents=True, exist_ok=True)
 TTS_URL = os.getenv("TTS_URL", "http://127.0.0.1:10101")
 TTS_SPEAKER = int(os.getenv("TTS_SPEAKER_ID", "888753760"))
-CANVASES = {"352x640": (352, 640), "640x352": (640, 352)}
+
+
+def parse_canvas(canvas: str) -> tuple[int, int]:
+    """"幅x高さ"。32 の倍数なら自由(1 クリップの予算との照合は engine が行う)。"""
+    try:
+        w, h = (int(v) for v in canvas.lower().split("x"))
+    except ValueError:
+        raise HTTPException(400, f"canvas は 幅x高さ(例 352x640、768x448)。{canvas!r} は不可") from None
+    if w % 32 or h % 32 or w < 256 or h < 256:
+        raise HTTPException(400, f"幅・高さは 32 の倍数で 256 以上({canvas} は不可)")
+    return w, h
+
+def resolve_canvas(preset: str, canvas: str) -> tuple[int, int, str | None]:
+    """preset(例 16:9-768)があればその生成の形と配信サイズへの拡縮フィルタ、無ければ canvas("幅x高さ")を 32 の倍数として使う。
+    戻り値 (幅, 高さ, mux の scale フィルタ or None)。"""
+    if preset:
+        pr = C.PRESETS.get(preset)
+        if pr is None:
+            raise HTTPException(400, f"preset は {list(C.PRESETS)} から({preset!r} は不可)")
+        return pr.gen[0], pr.gen[1], pr.scale_vf
+    w, h = parse_canvas(canvas)
+    return w, h, None
+
+
+def compose_vf(*parts: str | None) -> str | None:
+    vf = ",".join(p for p in parts if p)
+    return vf or None
+
 
 app = FastAPI(title="h3-fast-engine demo")
 BACKEND_KIND = os.getenv("H3FAST_BACKEND", "native")  # native = 同プロセスの常駐エンジン / gateway = diffusers-movie-server 経由(暫定)
@@ -62,13 +90,15 @@ async def index():
 @app.post("/api/jobs")
 async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: float = Form(5.0),
                      image: UploadFile | None = File(None), audio: UploadFile | None = File(None), text: str = Form(""),
-                     canvas: str = Form("352x640"), steps: int | None = Form(None), seed: int = Form(1004),
-                     pin_all: bool = Form(False), nr: bool = Form(False), framing: str = Form("auto")):
+                     canvas: str = Form("352x640"), preset: str = Form(""), steps: int | None = Form(None), seed: int = Form(1004),
+                     pin_all: bool = Form(False), nr: bool = Form(False), framing: str = Form("auto"),
+                     clip_seconds: float = Form(workflow.MAX_CLIP_SECONDS)):
     """mode=t2va: prompt + seconds → 映像 + 音声(H3 が音声も作る)。mode=ref2va: 参照画像 + 音声(または文章 → TTS)→ 口の合った動画
-    (固定・hqdn3d・画角はトーキングヘッド向けの任意指定、既定 off)。"""
-    if canvas not in CANVASES:
-        raise HTTPException(400, f"canvas は {list(CANVASES)} から")
-    w, h = CANVASES[canvas]
+    (固定・hqdn3d・画角はトーキングヘッド向けの任意指定、既定 off)。
+    形は preset(16:9-768 など。配信サイズへ mux で拡縮)か canvas(幅x高さ、32 の倍数)で指定する。preset があれば canvas は無視。
+    ref2va の音声は clip_seconds(既定 14.37 = 1 本の上限)ごとに分けて作る。形との予算は engine が検査する(1280 は 7.25 まで等)。"""
+    w, h, scale_vf = resolve_canvas(preset, canvas)
+    vf = compose_vf("hqdn3d=0:0:4:4" if nr else None, scale_vf)
     job_id = uuid.uuid4().hex[:12]
     work = DATA / job_id
     if mode == "t2va":
@@ -79,7 +109,7 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
         job = workflow.JobState(job_id)
         jobs[job_id] = job
         asyncio.create_task(workflow.run_t2va_job(job, backend, work, prompt=prompt.strip(), seconds=seconds, width=w, height=h,
-                                                  steps=steps, seed=seed, nr="hqdn3d=0:0:4:4" if nr else None))
+                                                  steps=steps, seed=seed, vf=vf))
         return job.to_dict()
     if mode != "ref2va":
         raise HTTPException(400, "mode は t2va / ref2va")
@@ -100,8 +130,26 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
     job = workflow.JobState(job_id)
     jobs[job_id] = job
     asyncio.create_task(workflow.run_job(job, backend, work, image=img, audio=aud, width=w, height=h, steps=steps or 3, seed=seed,
-                                         pin_all=pin_all, nr="hqdn3d=0:0:4:4" if nr else None, framing=framing))
+                                         pin_all=pin_all, vf=vf, framing=framing, clip_seconds=clip_seconds))
     return job.to_dict()
+
+
+@app.get("/api/presets")
+async def list_presets():
+    """画角のプリセット一覧(生成の形 canvas、配信サイズ out、このプロファイルで使える最長秒 max_seconds。None は予算外)。"""
+    return C.presets(backend.profile if BACKEND_KIND == "native" else C.PROFILES["32gb-blackwell"])
+
+
+@app.post("/api/prepare")
+async def prepare(canvas: str = Form("352x640"), preset: str = Form(""), seconds: float = Form(7.25)):
+    """形・長さを指定した時点で Sol の実行体を作っておく(生成の前に済ませると初回の 1〜3s、初めての形の 40〜90s が生成に乗らない)。"""
+    if BACKEND_KIND != "native":
+        raise HTTPException(400, "native backend only")
+    w, h, _ = resolve_canvas(preset, canvas)
+    try:
+        return await backend.prepare(width=w, height=h, seconds=seconds)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @app.get("/api/debug/mem")

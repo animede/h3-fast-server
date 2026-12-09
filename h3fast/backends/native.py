@@ -28,6 +28,9 @@ class NativeBackend:
     def load(self) -> dict:
         return self.engine.load()
 
+    async def prepare(self, *, width: int, height: int, seconds: float) -> dict:
+        return await asyncio.to_thread(self.engine.prepare, width, height, seconds)
+
     async def upload(self, path: Path) -> str:
         aid = uuid.uuid4().hex
         dst = self.assets / f"{aid}{path.suffix}"

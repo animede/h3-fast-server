@@ -21,12 +21,20 @@ class Profile:
     name: str
     width: int                          # 既定の形(起動時の Sol 暖機と warmup)
     height: int
-    shapes: tuple = ((352, 640), (640, 352))   # 受け付ける形。Sol の実行体は 1 つだけ常駐し、形が変わると作り直す(~2s)
+    # 形(幅・高さ)は 32 の倍数なら自由。Sol の実行体は (T,H,W) ごとに 1 つで、1 つだけ常駐し形が変わると作り直す(1〜3s)。
+    # 起動時に暖機する (幅, 高さ, 秒)。最後の 1 つが常駐する(既定の形を最後に)。初めての形は Triton の自動調整で 40〜90s かかり
+    # 一時メモリも +3.5〜5GB 乗るので、使う形はここか /api/prepare で生成の前に済ませておく。
+    prewarm: tuple = ((640, 352, 7.25), (352, 640, 7.25))
     steps: int = 3                      # ref2va: 評価 2 回(4 step 用 LoRA、強度 0.8)
     t2va_steps: int = 5                 # t2va / fl2va: 評価 4 回(fl2v 4 step LoRA の設計値。3 回は破綻が出る)
-    max_seconds: float = 7.25           # Sol の固定長 52 潜在(7.29s)の内側
+    max_seconds: float = 14.37          # 1 クリップの上限(H3 は 360 コマまで → 17k+5 に揃えて 345 コマ = 14.375s)。長さの級で Sol の固定長を選ぶ
     min_seconds: float = 2.3            # 56 コマ
-    sol_pad_t: int = 52
+    # 長さの級: (上限秒, Sol の固定長 T)。クリップはその級の T に詰めて復号する(級が同じなら作り直しなし)
+    length_classes: tuple = ((7.25, 52), (10.0, 72), (14.37, 102))   # 175 / 243 / 345 コマ
+    # 1 クリップの予算(潜在/コマ × T)。3520×52 = 1280×704 の 7.25 秒(実測ピーク 28.5GB、時間分割あり)。これ以上は 32GB で未確認。
+    # 1024×768 7.25s(159,744)は 25.9GB、1024×576 7.25s(119,808)は 24.4GB(2026-12-09)
+    max_tokens: int = 3520 * 52
+    vram_timeshare: bool = True         # denoise の間は Sol の作業領域を解放し、decode の間は transformer を退避する(ピーク −4〜12GB、+0.5s)
     ref_short_edge: int = 768
     quant: str = "ck-nvfp4"             # transformer_ref
     base_quant: str = "ck-w4a8"         # transformer(base)。NVFP4 化は bf16 pruned base の取得が要る(段階 B)
@@ -36,9 +44,21 @@ class Profile:
     video_vf: str | None = None         # 既定はフィルタ無し(hqdn3d はトーキングヘッド向けの任意指定)
     te_stream_window: int = 2
 
+    def pad_t_for(self, seconds: float) -> int:
+        """この長さのクリップを復号する Sol の固定長 T(長さの級)。"""
+        n_lat = num_frames_to_latents(seconds_to_num_frames(seconds, self))
+        for _sec, t in self.length_classes:
+            if t >= n_lat:
+                return t
+        raise ValueError(f"{seconds}s は長さの級 {self.length_classes} に収まらない")
+
+    @property
+    def sol_pad_t(self) -> int:
+        return self.length_classes[0][1]
+
     @property
     def sol_prewarm(self) -> str:
-        return f"{self.sol_pad_t}x{self.height // 16}x{self.width // 16}"
+        return ",".join(f"{self.pad_t_for(sec)}x{h // 16}x{w // 16}" for w, h, sec in self.prewarm)
 
 
 PROFILES = {
@@ -57,7 +77,7 @@ def apply_env_defaults(profile: Profile) -> None:
     """移植した部品が import 時に読む環境変数の既定を、このプロファイルに合わせて入れる。"""
     defaults = {
         "H3_DECODE_VAE": "sol", "H3_SOL_ENGINE": "fast", "H3_SOL_UINT8": "1", "H3_SOL_PAD_T": str(profile.sol_pad_t),
-        "H3_SOL_PREWARM": profile.sol_prewarm, "H3_SOL_MAX_ENGINES": "1", "H3_SOL_REF_OFFLOAD": "1", "H3_SOL_CUDA_GRAPH": "0",
+        "H3_SOL_PREWARM": profile.sol_prewarm, "H3_SOL_MAX_ENGINES": "1", "H3_SOL_REF_OFFLOAD": "1", "H3_SOL_SHARE_WEIGHTS": "1", "H3_SOL_CUDA_GRAPH": "0",
         "H3_NVFP4_KEEP_W4A8_LAYERS": profile.nvfp4_keep_w4a8_layers,
         "H3_LORA_FUSE": "2", "H3_LORA_COMPILE_OOP": "1", "H3_TURBO_LORA_SCALE": str(profile.lora_scale),
         "H3_LAST_PIN_LATENTS": "2", "H3_VIDEO_CRF": "16", "H3_VIDEO_X264_PRESET": "veryfast",
@@ -66,6 +86,61 @@ def apply_env_defaults(profile: Profile) -> None:
     }
     for k, v in defaults.items():
         os.environ.setdefault(k, v)
+
+
+# ---- 画角のプリセット(配信の標準サイズ) ----
+# 生成は 32 の倍数の形(gen)。16:9 の 768 / 1280 は 32 の倍数に乗らないので最寄りで作り、書き出し(mux)で配信サイズ(out)に拡縮する
+# (差は 2〜4%、見た目に出ない)。4:3 と 1024×576 は配信サイズそのまま。縦はそれぞれの転置(スマホ縦・TikTok = 9:16、3:4)。
+# 長さの上限(どの級まで使えるか)は max_tokens から決まる(presets() が計算する)。
+@dataclass(frozen=True)
+class Preset:
+    id: str                 # "16:9-768" のように 比:長辺
+    aspect: str             # "16:9" / "4:3" / "9:16" / "3:4"
+    long_edge: int          # 配信サイズの長辺
+    gen: tuple              # 生成の形 (幅, 高さ)。32 の倍数
+    out: tuple              # 配信サイズ (幅, 高さ)。gen と違えば mux で拡縮
+
+    @property
+    def scale_vf(self) -> str | None:
+        """mux の -vf に足す拡縮フィルタ(配信サイズが生成の形と同じなら None)。"""
+        if tuple(self.gen) == tuple(self.out):
+            return None
+        return f"scale={self.out[0]}:{self.out[1]}:flags=lanczos"
+
+
+def _presets() -> dict[str, Preset]:
+    # 横 16:9 と 4:3 を定義し、縦はそれぞれの転置で作る
+    land = {
+        "16:9": {640: ((640, 352), (640, 360)), 768: ((768, 448), (768, 432)), 1024: ((1024, 576), (1024, 576)), 1280: ((1280, 704), (1280, 720))},
+        "4:3": {640: ((640, 480), (640, 480)), 768: ((768, 576), (768, 576)), 1024: ((1024, 768), (1024, 768)), 1280: ((1280, 960), (1280, 960))},
+    }
+    flip = {"16:9": "9:16", "4:3": "3:4"}
+    out: dict[str, Preset] = {}
+    for asp, table in land.items():
+        for edge, (gen, dst) in table.items():
+            out[f"{asp}-{edge}"] = Preset(f"{asp}-{edge}", asp, edge, gen, dst)
+            v = flip[asp]
+            out[f"{v}-{edge}"] = Preset(f"{v}-{edge}", v, edge, (gen[1], gen[0]), (dst[1], dst[0]))
+    return out
+
+
+PRESETS: dict[str, Preset] = _presets()
+
+
+def preset_max_seconds(preset: Preset, profile: Profile) -> float | None:
+    """このプリセットで使える最長の級(秒)。予算に入る級が無ければ None(= このプロファイルでは使えない)。"""
+    w, h = preset.gen
+    best = None
+    for sec, t in profile.length_classes:
+        if (w // 16) * (h // 16) * t <= profile.max_tokens:
+            best = sec
+    return best
+
+
+def presets(profile: Profile) -> list[dict]:
+    """GUI / API 向けの一覧。使えないものも載せる(max_seconds=None)。"""
+    return [{"id": p.id, "aspect": p.aspect, "long_edge": p.long_edge, "canvas": f"{p.gen[0]}x{p.gen[1]}",
+             "out": f"{p.out[0]}x{p.out[1]}", "max_seconds": preset_max_seconds(p, profile)} for p in PRESETS.values()]
 
 
 def align_num_frames(n: int) -> int:
@@ -77,3 +152,20 @@ def align_num_frames(n: int) -> int:
 def seconds_to_num_frames(seconds: float, profile: Profile) -> int:
     seconds = max(profile.min_seconds, min(profile.max_seconds, seconds))
     return align_num_frames(round(seconds * FPS))
+
+
+def num_frames_to_latents(n: int) -> int:
+    """コマ数(17k+5 に揃えてある)→ 映像潜在の個数(5 潜在 = 17 コマ、端数 5 コマ = 2 潜在)。175 → 52、243 → 72、345 → 102。"""
+    return 5 * (n // 17) + 2
+
+
+def check_shape(width: int, height: int, seconds: float, profile: Profile) -> int:
+    """形と長さの検査。戻り値はこのクリップの Sol 固定長 T。幅・高さは 32 の倍数(H3 の制約)、潜在/コマ × T は予算以内。"""
+    if width % 32 or height % 32 or width < 256 or height < 256:
+        raise ValueError(f"幅・高さは 32 の倍数で 256 以上({width}x{height} は不可)")
+    pad_t = profile.pad_t_for(seconds)
+    tokens = (width // 16) * (height // 16) * pad_t
+    if tokens > profile.max_tokens:
+        raise ValueError(f"{width}x{height} × {seconds}s は予算を超える(潜在 {tokens} > {profile.max_tokens}。"
+                         f"1280×704 / 1024×768 は 7.25s まで、1024×576 / 768×576 は 10s まで、768×448 / 640×480 / 640×352 は 14.37s まで)")
+    return pad_t
