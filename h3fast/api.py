@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""h3-fast-engine のデモ用 API と GUI(薄い)。t2va(文章 → 映像 + 音声)と ref2va(参照画像 + 音声 → 口の合った動画)。
+"""h3-fast-server のデモ用 API と GUI(薄い)。t2va(文章 → 映像 + 音声)と ref2va(参照画像 + 音声 → 口の合った動画)。
 起動: ./run_demo.sh(:8795)。生成は backends/native.py(同プロセスの常駐エンジン)。"""
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ def compose_vf(*parts: str | None) -> str | None:
     return vf or None
 
 
-app = FastAPI(title="h3-fast-engine demo")
+app = FastAPI(title="h3-fast-server demo")
 BACKEND_KIND = os.getenv("H3FAST_BACKEND", "native")  # native = 同プロセスの常駐エンジン / gateway = diffusers-movie-server 経由(暫定)
 if BACKEND_KIND == "native":
     from h3fast.backends.native import NativeBackend

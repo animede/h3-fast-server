@@ -1,4 +1,4 @@
-# 高速化の手法の比較: diffusers-movie-server の H3 / h3-creator-studio / h3-fast-engine(2026-12-09)
+# 高速化の手法の比較: diffusers-movie-server の H3 / h3-creator-studio / h3-fast-server(2026-12-09)
 
 パフォーマンス比較の 1 回目。まず「何で速くしているか」を並べる。実測の比較(同じ機械・同じ入力)は次の段で行う。
 出どころ: movie-server `backends/minimax-h3/README.md`・`core/profile.py`・`gateway/backends.py`、creator-studio `studio/components.py`・
@@ -6,7 +6,7 @@
 
 ## 1. 三者の位置づけ
 
-| | diffusers-movie-server の H3 | h3-creator-studio | h3-fast-engine |
+| | diffusers-movie-server の H3 | h3-creator-studio | h3-fast-server |
 |---|---|---|---|
 | 役割 | 汎用バックエンド(t2va / fl2va / ref2va / t2i / ref2i、バッチ、LLM 整形)。VRAM 級 8〜96GB の分岐を持つ | 制作アプリ。**H3 の生成は movie-server のバックエンドそのもの**(`components/minimax-h3`、port 8611)を子プロセスで動かす | 専用エンジン。常駐・固定の形・1 本数秒に絞る。movie-server から部品を移植し、段取りを削った |
 | H3 の構成の決め方 | `H3_PROFILE`(auto = 総 VRAM で級を選ぶ)か gateway のプリセット(`realtime-ref2va-lx4-32gb` 等 30 種) | VRAM の**利用枠**から級を選ぶ(`h3_profile`: 利用枠以下の最大の級)。share モードの既定枠は総 VRAM の 1/2(上限 48GiB)なので、**96GB 機でも 32gb 級**、40〜48GB 機は 16gb 級。ライト版は `H3_PROFILE=lite` | プロファイル固定(`32gb-blackwell`)。環境変数の上書きは LoRA(`H3FAST_LORA_REF`)など少数 |
@@ -20,7 +20,7 @@ creator-studio は H3 を自分で速くしているのではなく、**movie-se
 ○ = 使う、△ = 条件つき / 選択肢、× = 使わない。creator-studio 列は 96GB 機で share モードのときの実効構成(32gb 級)を基準に、
 8〜16GB 級(16gb / 8gb / lite)の違いを括弧で示す。
 
-| 手法 | movie-server(gateway `realtime-ref2va-lx4-32gb` など実時間プリセット) | creator-studio(32gb 級 / 入門機) | h3-fast-engine |
+| 手法 | movie-server(gateway `realtime-ref2va-lx4-32gb` など実時間プリセット) | creator-studio(32gb 級 / 入門機) | h3-fast-server |
 |---|---|---|---|
 | transformer の量子化 | int8 / ck-w4a8 / NVFP4(Q/K/V は W4A8)/ fp8 / nf4 から選ぶ。実時間プリセットは NVFP4 | 32gb 級: **int8 をブロック単位で GPU へ流す**(`H3_LOWVRAM=group`、常駐しない)。lite: Kijai の pruned ck-w4a8 | **NVFP4 常駐**(ref)、ck-w4a8 常駐(base)。量子化キャッシュから読む |
 | AdaLN-pruned transformer_ref(50 層) | △(`H3_PRUNED=1`、実時間・pruned 系プリセット) | ×(級の既定には無い。lite のみ pruned ck-w4a8) | ○(ref・base とも pruned) |
@@ -56,9 +56,9 @@ movie-server の H3 は `H3_LOWVRAM` で「大きい重みをどう置くか」�
 補足:
 
 - 「律速はデノイズではなく load/free の固定費」が movie-server の中心的な発見で、全常駐 + int8(96gb-int8)でも ref2va の 92.7s のうち
-  66.3s が固定費(参照の符号化 55s は TE の vision tower。h3-fast-engine ではこれが 0.4s + prefix KV キャッシュ)。
+  66.3s が固定費(参照の符号化 55s は TE の vision tower。h3-fast-server ではこれが 0.4s + prefix KV キャッシュ)。
 - 常駐系の上位プリセット(`96gb-pruned-resident`、`48gb-pruned-lowvram`、`realtime-ref2va-*`、`ref2va-only-32gb`)は、この 3 方式の上に
-  pruned + 量子化キャッシュ + 全常駐 + prefix KV + TE stream を重ねたもので、h3-fast-engine はその終点(`realtime-ref2va-lx4-32gb` 相当)を
+  pruned + 量子化キャッシュ + 全常駐 + prefix KV + TE stream を重ねたもので、h3-fast-server はその終点(`realtime-ref2va-lx4-32gb` 相当)を
   専用に書き直したもの。
 - 同じ機械でも、方式が違えば同一 seed の画は変わる(int8 / 投影 TE / SDPA は軌道の分岐。FEATURES.md「速度の正直な注記」)。
   比較は目視で行う。
@@ -75,7 +75,7 @@ PRO 6000・352×640・7.29 秒の連続生成で、cadence 約 4.2s(実時間比
 
 creator-studio の実効構成(32gb 級 = group offload + fp16 VAE + 4 step 用 LoRA 4 step、常駐なし)はこの 1・3・4 を持たない。
 README の実測(MV「星降る夜に歌う」、横長 768×448・5〜6.5 秒のシーン): PRO 6000 で 1 シーン 1 分 12〜33 秒、RTX 4060 8GB で 3.6〜5.4 分。
-同じ機械・近い形(h3-fast-engine 768×448 7.25 秒)は 1 本 12 秒前後(design.md)なので、**同一機で 5〜8 倍の差**が見込まれるが、
+同じ機械・近い形(h3-fast-server 768×448 7.25 秒)は 1 本 12 秒前後(design.md)なので、**同一機で 5〜8 倍の差**が見込まれるが、
 入力・長さ・LoRA が違うので次の段で揃えて測る。
 
 ## 4. 次の段(実測)で揃えること
@@ -91,7 +91,7 @@ README の実測(MV「星降る夜に歌う」、横長 768×448・5〜6.5 秒�
 
 条件: RTX PRO 6000 Blackwell 96GB 1 枚(`CUDA_VISIBLE_DEVICES=0`)、ref2va、768×448、音声 6.86 秒 → 175 コマ(7.29 秒)、seed 1004、
 公式 6 セクションの同じプロンプト、参照は 1024² の全身画 1 枚。各構成でサーバを立て直し、3 本投げて 2 本目以降を定常値とした
-(1 本目は初回ロード・autotune・Sol の組み立てを含む)。movie-server は `/api/ref2va`、h3-fast-engine は `/api/jobs`(clip_seconds 7.25、pins なし)。
+(1 本目は初回ロード・autotune・Sol の組み立てを含む)。movie-server は `/api/ref2va`、h3-fast-server は `/api/jobs`(clip_seconds 7.25、pins なし)。
 時間は各サーバが返す `total_elapsed_s`(壁時計との差は 0.5 秒以内)。
 
 | 構成 | 起動の指定 | step(評価回数) | 参照の短辺 | 合計(定常) | denoise | decode | 残り(固定費) | peak VRAM | 1 本目 |
@@ -100,7 +100,7 @@ README の実測(MV「星降る夜に歌う」、横長 768×448・5〜6.5 秒�
 | B: movie-server 96gb-int8(全常駐) | `H3_TRANSFORMER_QUANT=int8` | 4(3) | 2048 | **34.8s** | 18.5s | 4.5s | 11.8s | 75.0GB | 76.0s |
 | C: movie-server realtime-ref2va-lx4-32gb(NVFP4 + Sol) | プリセットの env 一式(`H3_SOL_PREWARM=52x48x28`) | 3(2) | 768 | **10.2s** | 4.7s | 4.2s | 1.3s | 30.1GB | 49.6s |
 | C': 同上、参照の短辺 2048 | 同上 | 3(2) | 2048 | 13.4s | 7.4s | 4.2s | 1.8s | 31.4GB | 20.0s |
-| D: h3-fast-engine(既定: 8step LoRA、評価 2 回) | `run_demo.sh` | 3(2) | 768 | **7.2s** | 5.2s | 1.0s(+mux 0.8s) | 0.3s | 22.5GB | 10.8s |
+| D: h3-fast-server(既定: 8step LoRA、評価 2 回) | `run_demo.sh` | 3(2) | 768 | **7.2s** | 5.2s | 1.0s(+mux 0.8s) | 0.3s | 22.5GB | 10.8s |
 
 - A と B は turbo LoRA 4 step(movie-server の run.sh の既定は 8step v1.0 のファイルを 4 step で使う)。C は 4step v1.0 を 0.05、D は 8step v1.1 を 0.0625。
   A/B を 3 step にすれば denoise は 2/3 になるが、固定費は変わらない。
@@ -118,7 +118,7 @@ README の実測(MV「星降る夜に歌う」、横長 768×448・5〜6.5 秒�
 A・B・C は全身が白背景に立つ構図を 175 コマ保った。C' だけ参照の正方形領域の左右に背景のぼかしが足された(軌道差)。
 
 **D は最初 5 本すべてが後半で顔アップへ流れた**(step 3/4/5、vocal_lock の有無、LoRA 4step/8step のどれでも)。原因は movie-server との差分を
-追って判明: h3-fast-engine は参照をキャンバスの縦横比に中央で切ってから渡していた(r-n-v 由来の `crop_to_aspect`、1024² → 1024×597)。
+追って判明: h3-fast-server は参照をキャンバスの縦横比に中央で切ってから渡していた(r-n-v 由来の `crop_to_aspect`、1024² → 1024×597)。
 16:9 に切ると頭と足が落ち、モデルは欠けた顔を補って顔アップへ流れる。movie-server は切らずに渡す(短辺だけ揃える)。
 切り出しを任意指定(`ref_crop`、既定 off)に変えると D も 4/4 本で全身を保った。これまでの ref2va の検証(§design.md 2026-12-09 夜)は
 640×480 で、1024² を 4:3 に切っても全身が残っていたため気づかなかった。**参照の構図を保つなら切らない**が正しい既定。
@@ -146,7 +146,7 @@ r-n-v の開発ノート 15.20 の指摘(diffusers 版 H3 の `num_inference_ste
 | A 32gb 級 | 8step v1.0 | 4(3) | 54.0s | 22.0s | 7.3s | 0.24 | 全身・白背景 |
 | | | 5(4) | 65.4s | 29.4s | 7.4s | 0.30 | 同上 |
 | | | 9(8) | 95.1s | 60.5s | 7.6s | 0.30 | 同上 |
-| D h3-fast-engine | 4step v1.1(0.0625)| 3(2) | 7.5s | 5.3s | 2.7s | 0.17 | 全身・白背景 |
+| D h3-fast-server | 4step v1.1(0.0625)| 3(2) | 7.5s | 5.3s | 2.7s | 0.17 | 全身・白背景 |
 | | | 4(3) | 10.2s | 8.1s | 2.7s | 0.30 | 同上 |
 | | | 5(4、学習どおり) | 13.0s | 10.8s | 2.7s | 0.23 | 同上、顔は 3 step より締まる |
 | | 8step v1.1(既定) | 3(2) | 7.5s | 5.3s | 2.7s | 0.12 | 全身・白背景。前髪の縁がわずかに二重、最も静止に近い |
@@ -164,7 +164,7 @@ r-n-v の開発ノート 15.20 の指摘(diffusers 版 H3 の `num_inference_ste
   (版と強度の差)。
 - movie-server の既定「8step v1.0 を 4 step(評価 3 回)で回す」(2026-09-09 の A/B)は、今回の 1 seed でも妥当。学習どおりの 9 step
   は 2 倍のコストに対して線がわずかに締まる程度で、A/B の「8 step の優位は確認できず」は評価 7 回と 3 回の比較だったが、8 回でも結論は変わらない。
-- h3-fast-engine の既定(8step v1.1、評価 2 回)は最も静止に近く、前髪の縁にわずかな二重が残る。動きのある内容や細部の締まりが要るなら
+- h3-fast-server の既定(8step v1.1、評価 2 回)は最も静止に近く、前髪の縁にわずかな二重が残る。動きのある内容や細部の締まりが要るなら
   `steps=5`(評価 4 回、+5.5s)が次の段。4step v1.1 の評価 4 回も同じ時間で選べる。
 - 数え方そのものは「N step = 評価 N−1 回」のまま各アプリに残っている。直すなら API の意味を変えるより、UI の表示を「評価回数」にする
   か、各アプリの既定値をこの表で選び直す方が安全。

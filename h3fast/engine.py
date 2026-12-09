@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""h3-fast-engine の本体: 固定の形で全部を常駐させ、ref2va(参照画像 + 音声の固定)を 1 本数秒で返す。
+"""h3-fast-server の本体: 固定の形で全部を常駐させ、ref2va(参照画像 + 音声の固定)を 1 本数秒で返す。
 
 移植元 diffusers-movie-server の generate_ref2va(docs/port-notes-generate_ref2va.txt)から、モード切替・VRAM 級ごとの分岐・
 モデルの出し入れを外したもの。起動時(`load`)に TE / transformer_ref / VAE / Sol を載せ、以後は動かさない。

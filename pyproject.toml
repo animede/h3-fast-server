@@ -1,5 +1,5 @@
 [project]
-name = "h3-fast-engine"
+name = "h3-fast-server"
 version = "0.0.1"
 description = "MiniMax-H3 の固定形・常駐の高速生成エンジン(ref2va + 音声固定、先頭・末尾固定、Sol-H3-VAE)+ API + MCP"
 requires-python = ">=3.12"

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""h3-fast-engine: プロンプト・参照の符号化と埋め込みキャッシュ、参照 prefix cache。移植元 diffusers-movie-server backends/minimax-h3/core/runner.py(Apache-2.0、同一著者)。
+"""h3-fast-server: プロンプト・参照の符号化と埋め込みキャッシュ、参照 prefix cache。移植元 diffusers-movie-server backends/minimax-h3/core/runner.py(Apache-2.0、同一著者)。
 2026-12-08 時点の版から取り出し、固定プロファイル向けに環境変数の既定を整理する。"""
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ import copy  # noqa: E402
 import hashlib  # noqa: E402
 import weakref  # noqa: E402
 
-# h3-fast-engine の固定値(32gb-blackwell プロファイル): 投影 TE は使わない、参照 prefix cache は 1 件で CPU に退避、
+# h3-fast-server の固定値(32gb-blackwell プロファイル): 投影 TE は使わない、参照 prefix cache は 1 件で CPU に退避、
 # 参照 latent cache あり、hyperflow なし。
 H3_TE_PROJ = ""
 H3_REF_PREFIX_CACHE_SINGLE = True

@@ -1,4 +1,4 @@
-# h3-fast-engine 設計(2026-12-08、着手時点)
+# h3-fast-server 設計(2026-12-08、着手時点)
 
 MiniMax-H3 を「固定の形で全部常駐させ、1 本数秒で返す」ことだけに絞ったエンジン。汎用の
 diffusers-movie-server(モード切替・VRAM 級ごとの分岐を持つ)とは別物で、相互に依存しない。
@@ -104,7 +104,7 @@ scripts/        setup(依存と重みの取得、量子化キャッシュの作�
    125GB の箱でも OOM killer に落ちた(2026-12-08 12:58)。配布条件は「32GB GPU + RAM 64GB 以上、単独」。
 4. ~~ディスク~~ → 2026-12-08 に整理して空き 14GB → 110GB。消したのは flux2-klein-ref2i 系の models、embeddinggemma-2 の jawiki 索引(HF の LTX-2.5-Diffusers は ltx2_5 の既定 decoder が使うので一度消して取り直した)。同一内容のモデル 7 件(Sol-H3-VAE ↔ Open-H3-Regenerate-2K など)はハードリンクにまとめた。残りの候補(30 日以上未読): ComfyUI/models 121G、HF Qwen-Image 系 93G・3D 系 75G、local-image-studio 41G。
 5. その先: fl2va / t2va を同じ常駐で(base compile フックの修正、t2va は 4 step)→ ワークフロー → API(同期 / ジョブ / SSE)→ MCP
-   → 導入スクリプト(キャッシュは初回に作る)→ README 日英 → GitHub `animede/h3-fast-engine`(公開/非公開はユーザー確認)。
+   → 導入スクリプト(キャッシュは初回に作る)→ README 日英 → GitHub `animede/h3-fast-server`(公開/非公開はユーザー確認)。
 
 ### 起動のしかた(この箱)
 
@@ -112,8 +112,8 @@ scripts/        setup(依存と重みの取得、量子化キャッシュの作�
 systemd-run --user --unit aivis-$(date +%s) -p OOMPolicy=continue --setenv=CUDA_VISIBLE_DEVICES=1 \
   -p WorkingDirectory=$HOME/AivisSpeech-Engine $HOME/AivisSpeech-Engine/.venv/bin/python run.py --use_gpu --port 10101
 systemd-run --user --unit h3fast-demo-$(date +%s) -p OOMPolicy=continue --setenv=CUDA_VISIBLE_DEVICES=0 \
-  -p WorkingDirectory=$HOME/h3-fast-engine -p StandardOutput=file:/tmp/claude-1000/h3fast-demo.log -p StandardError=file:/tmp/claude-1000/h3fast-demo.log \
-  $HOME/h3-fast-engine/run_demo.sh
+  -p WorkingDirectory=$HOME/h3-fast-server -p StandardOutput=file:/tmp/claude-1000/h3fast-demo.log -p StandardError=file:/tmp/claude-1000/h3fast-demo.log \
+  $HOME/h3-fast-server/run_demo.sh
 ```
 `--scope` ではなく service にする(scope は起動したシェルが死ぬと道連れ)。`pkill -f` は自分のシェルに当たるので使わない。
 
@@ -296,7 +296,7 @@ H3 は幅・高さとも 32 の倍数のみ(432 は不可)。7.25s・評価 4 �
 
 ## ref2va が顔のアップに寄る要因の切り分け(2026-12-09 夜)
 
-症状: r-n-v 由来の構成(h3-fast-engine の ref2va)では、全身の参照画像でも極端な顔アップ(目が画面を埋める)になる。
+症状: r-n-v 由来の構成(h3-fast-server の ref2va)では、全身の参照画像でも極端な顔アップ(目が画面を埋める)になる。
 story-studio や公式の経路では起きない、との指摘を受けて `scripts/probe_drift.py` で条件を変えて比べた(640×480、同じ参照・音声・seed、
 判定は接写シートの目視と `drift_metric` 相関。負の値は極端な寄り、0.3 前後が胸上、0.7 以上で全身)。
 結果は `data/probe-drift-20261209/`(基準・`8step/`・`lora0/`・`w4a8/`・`prompt/`・`prompt2/`)。
@@ -353,7 +353,7 @@ sage ↔ native attention、ck-nvfp4 ↔ ck-w4a8(w4a8 は全身文でも二重�
 
 ### 参照の切り出しが顔アップの最後の要因だった(2026-12-09 夜、性能比較の副産物)
 
-movie-server と同じ入力(768×448、公式プロンプト、seed 1004、1024² の全身画)で h3-fast-engine だけが 5/5 本で顔アップへ流れ、
+movie-server と同じ入力(768×448、公式プロンプト、seed 1004、1024² の全身画)で h3-fast-server だけが 5/5 本で顔アップへ流れ、
 step 数・vocal_lock・LoRA を変えても変わらなかった。差分は参照の扱い: 本エンジンは `crop_to_aspect` でキャンバスの縦横比に中央で
 切ってから渡していた(r-n-v の「参照 = 顔」の前提)。16:9 では頭と足が落ち、モデルが欠けた顔を補って顔アップへ流れる。
 切り出しを `ref_crop`(API の Form、UI のチェック、既定 off)に下げ、切らずに渡すと 4/4 本で全身を保った。

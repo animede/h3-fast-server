@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """全身の参照が顔アップに寄る要因の切り分け(2026-12-09)。公式の ref2va / story-studio では寄らない(ユーザー)。
-h3-fast-engine の ref2va が公式と違う点: 先頭・末尾固定、r-n-v 由来のプロンプト、参照の短辺 768(story-studio は 1024、diffusers 既定 2048)、
+h3-fast-server の ref2va が公式と違う点: 先頭・末尾固定、r-n-v 由来のプロンプト、参照の短辺 768(story-studio は 1024、diffusers 既定 2048)、
 評価 2 回、vocal_lock、NVFP4。同じ参照(全身・白背景)と音声で条件を 1 つずつ変え、端点画像との相関(drift_metric)で寄りを測る。
 使い方: venv/bin/python scripts/probe_drift.py <out_dir> [条件名,...] [--attn native] [--lora-scale 0] [--ref-quant ck-w4a8|int8dyn-convrot]
 読み込み時の設定(attention backend、turbo LoRA の強度、ref の量子化キャッシュ)は環境変数とプロファイルの差し替えで変える(別プロセスで)。"""

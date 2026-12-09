@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from __future__ import annotations
-"""h3-fast-engine: TE の LM 層を pinned ホストから窓付きで流す。移植元 diffusers-movie-server backends/minimax-h3/core/testream.py(Apache-2.0、同一著者)。
+"""h3-fast-server: TE の LM 層を pinned ホストから窓付きで流す。移植元 diffusers-movie-server backends/minimax-h3/core/testream.py(Apache-2.0、同一著者)。
 2026-12-08 時点の版から取り出し、固定プロファイル向けに環境変数の既定を整理する。"""
 """H3 text_encoder (Qwen3-VL-32B, bnb-4bit) の窓付き層ストリーミング (`H3_TE_STREAM=1`)。
 

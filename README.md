@@ -1,6 +1,6 @@
-# h3-fast-engine
+# h3-fast-server
 
-[English](README.en.md)
+[English](README.en.md)(旧名 h3-fast-engine。2026-12-09 に改名)
 
 MiniMax-H3 を「固定の形で全部常駐させ、1 本数秒で返す」ことだけに絞った動画生成エンジン(ワークフロー + API + MCP)。
 MiniMax-H3 を 32GB に常駐させ、文章から映像 + 音声(t2va)を 352×640・7.25 秒で約 8 秒、参照画像(1 枚か複数枚。音声は任意で、無ければ音も H3 が作る)から動画(ref2va、プロンプトは呼び出し側)を 7.29 秒クリップあたり約 4 秒で作る。最初・最後のコマ(どちらか一方でも可)から動画(fl2va)は 768×448・7.25 秒で約 13 秒。t2va / fl2va は 14.37 秒を超えると前の本の最後のコマで次を続ける数珠つなぎ(合計 120 秒まで。`prompts` で本ごとの文)。画質は `quality` = fast(既定)/ high(評価回数 2 倍前後と CRF 16。768×448・7.25 秒で ref2va 9→14 秒、fl2va 13→19 秒、VRAM は同じ)。1280×704 は 7.25 秒のみで、ref2va fast 22 秒 / high 41 秒、fl2va・t2va fast 45 秒前後、ピーク 28.8GB(PyTorch の確保量 26.8GiB。確保量を 30GiB に制限した模擬で通るので 32GB 級にも入る見込み)。
@@ -37,7 +37,7 @@ GPU は専有が前提(TTS・LLM・デスクトップ描画の同居は不可)�
 ### 1. venv と依存
 
 ```bash
-cd h3-fast-engine
+cd h3-fast-server
 python3.12 -m venv venv && venv/bin/pip install --upgrade pip
 venv/bin/pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu128
 venv/bin/pip install "git+https://github.com/huggingface/diffusers.git@d5baa4fb548294f47dbca49890abd4b291204c60"
@@ -137,7 +137,7 @@ curl -s -X POST http://127.0.0.1:8795/api/jobs -F mode=t2va -F canvas=640x352 -F
 このリポジトリのコードは Apache License 2.0(`LICENSE`、`NOTICE`)。著作権は YUZUKI (animede)。各ソースファイルの先頭に表記がある。
 
 **クレジット表記のお願い**: このエンジンやその派生物を使った成果物・サービス・記事・論文などで、可能な範囲で
-「h3-fast-engine by YUZUKI (animede) — https://github.com/animede/h3-fast-engine」のような表記をしていただけると助かります。
+「h3-fast-server by YUZUKI (animede) — https://github.com/animede/h3-fast-server」のような表記をしていただけると助かります。
 これは任意のお願いで、Apache License 2.0 が与える権利を制限したり条件を加えたりするものではありません(`NOTICE` の商用利用の連絡のお願いも同じ)。
 
 モデル・重み・外部ライブラリはこのリポジトリでは再配布せず、それぞれの条件に従います(初回起動と setup で取得する):

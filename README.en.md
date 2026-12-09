@@ -1,6 +1,6 @@
-# h3-fast-engine
+# h3-fast-server
 
-[日本語](README.md)
+[日本語](README.md) (formerly h3-fast-engine; renamed 2026-12-09)
 
 A video generation engine (workflow + API + MCP) built around one idea: keep all of MiniMax-H3 resident at fixed shapes and return a clip in seconds.
 MiniMax-H3 stays resident in 32GB of VRAM. Text to video + audio (t2va) at 352×640 for 7.25 s takes about 8 s. Reference image(s) to video (ref2va; one or several images, audio optional — without audio H3 generates the sound too; the prompt is supplied by the caller) takes about 4 s per 7.29 s clip. First/last frame to video (fl2va; either frame alone is fine) at 768×448 for 7.25 s takes about 13 s. For t2va / fl2va beyond 14.37 s the engine chains clips, starting each one from the last frame of the previous clip (up to 120 s in total; `prompts` gives one prompt per clip). Quality is chosen with `quality` = fast (default) / high (roughly twice the evaluations and CRF 16; at 768×448 × 7.25 s ref2va goes 9→14 s, fl2va 13→19 s, same VRAM). 1280×704 is limited to 7.25 s: ref2va fast 22 s / high 41 s, fl2va and t2va fast about 45 s, peak 28.8GB (26.8GiB of PyTorch allocation; it passes with the allocation capped at 30GiB, so it is expected to fit a 32GB card).
@@ -37,7 +37,7 @@ The GPU must be dedicated (no TTS, LLM or desktop rendering on the same card).
 ### 1. venv and dependencies
 
 ```bash
-cd h3-fast-engine
+cd h3-fast-server
 python3.12 -m venv venv && venv/bin/pip install --upgrade pip
 venv/bin/pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu128
 venv/bin/pip install "git+https://github.com/huggingface/diffusers.git@d5baa4fb548294f47dbca49890abd4b291204c60"
@@ -137,7 +137,7 @@ With the returned `id`, once `GET /api/jobs/<id>` reports `"status": "done"`, `G
 The code in this repository is under the Apache License 2.0 (`LICENSE`, `NOTICE`). Copyright YUZUKI (animede). Every source file carries the notice in its header.
 
 **A request for credit**: if you use this engine or a derivative in a product, service, article, paper or similar, we would appreciate a credit where practical, such as
-"h3-fast-engine by YUZUKI (animede) — https://github.com/animede/h3-fast-engine".
+"h3-fast-server by YUZUKI (animede) — https://github.com/animede/h3-fast-server".
 This is a voluntary request; it does not restrict or add conditions to the rights granted by the Apache License 2.0 (the same applies to the commercial-use contact request in `NOTICE`).
 
 Models, weights and external libraries are not redistributed here and remain under their own terms (they are fetched on first start and by setup):

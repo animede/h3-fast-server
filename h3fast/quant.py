@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from __future__ import annotations
-"""h3-fast-engine: NVFP4 / W4A8 線形層と量子化キャッシュ、ブロック compile。移植元 diffusers-movie-server backends/minimax-h3/core/pruned.py(Apache-2.0、同一著者)。
+"""h3-fast-server: NVFP4 / W4A8 線形層と量子化キャッシュ、ブロック compile。移植元 diffusers-movie-server backends/minimax-h3/core/pruned.py(Apache-2.0、同一著者)。
 2026-12-08 時点の版から取り出し、固定プロファイル向けに環境変数の既定を整理する。"""
 """AdaLN-pruned MiniMax-H3 transformer_ref の読み込みヘルパー(H3_PRUNED=1)。
 

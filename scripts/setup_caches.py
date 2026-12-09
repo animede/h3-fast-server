@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""h3-fast-engine の量子化キャッシュ(初回だけ)を、diffusers-movie-server 無しで作る。
+"""h3-fast-server の量子化キャッシュ(初回だけ)を、diffusers-movie-server 無しで作る。
 
 エンジンは起動時に次の 3 つを `H3FAST_PREQUANT_DIR`(既定 ~/diffusers-movie-server/backends/minimax-h3/models/prequant)から読む:
 

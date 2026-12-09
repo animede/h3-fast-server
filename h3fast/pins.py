@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""h3-fast-engine: 音声の固定(vocal_lock)と先頭・末尾コマの固定。移植元 diffusers-movie-server backends/minimax-h3/core/runner.py(Apache-2.0、同一著者)。
+"""h3-fast-server: 音声の固定(vocal_lock)と先頭・末尾コマの固定。移植元 diffusers-movie-server backends/minimax-h3/core/runner.py(Apache-2.0、同一著者)。
 2026-12-08 時点の版から取り出し、固定プロファイル向けに環境変数の既定を整理する。"""
 from __future__ import annotations
 

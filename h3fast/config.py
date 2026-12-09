@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""h3-fast-engine の固定プロファイル。部品モジュール(sol / lora / quant / prompt)は移植元の名残で環境変数を読むので、
+"""h3-fast-server の固定プロファイル。部品モジュール(sol / lora / quant / prompt)は移植元の名残で環境変数を読むので、
 それらを import する前にここで既定値を入れる(ユーザーの環境変数があればそちらが勝つ)。"""
 from __future__ import annotations
 
