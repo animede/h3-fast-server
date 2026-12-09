@@ -92,12 +92,12 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
                      image: UploadFile | None = File(None), audio: UploadFile | None = File(None), text: str = Form(""),
                      canvas: str = Form("352x640"), preset: str = Form(""), steps: int | None = Form(None), seed: int = Form(1004),
                      pins: str = Form(""), nr: bool = Form(False), shot: str = Form(""), vocal_lock: bool = Form(False),
-                     clip_seconds: float = Form(workflow.DEFAULT_CLIP_SECONDS)):
+                     clip_seconds: float = Form(workflow.DEFAULT_CLIP_SECONDS), ref_crop: bool = Form(False)):
     """mode=t2va: prompt + seconds → 映像 + 音声(H3 が音声も作る)。mode=ref2va: 参照画像 + 音声(または文章 → TTS)+ prompt → 動画。
     prompt は H3 公式の形式(t2va は 3 項目、ref2va は 6 セクション)ならそのまま、平文なら公式の形に包む([Shot 1] の本文になる。
     ref2va で空なら参照の被写体を保つ一文だけ。エンジンは発話・顔の文を足さない)。
     shot は肯定形のショットサイズの補助(""=足さない / full / waist / chest)。vocal_lock は音声潜在の固定(発話の口の同期向け、既定 off)。
-    pins は参照画像による先頭・末尾の固定(""=なし / ends / all、workflow.run_job 参照)、nr は hqdn3d。いずれも既定 off。
+    pins は参照画像による先頭・末尾の固定(""=なし / ends / all、workflow.run_job 参照)、ref_crop は参照をキャンバスの縦横比に切る、nr は hqdn3d。いずれも既定 off。
     形は preset(16:9-768 など。配信サイズへ mux で拡縮)か canvas(幅x高さ、32 の倍数)で指定する。preset があれば canvas は無視。
     ref2va の音声は clip_seconds(既定 7.25、上限 14.37。長い 1 本は中ほどで構図が崩れやすい)ごとに分けて作る。形との予算は engine が検査する(1280 は 7.25 まで等)。"""
     w, h, scale_vf = resolve_canvas(preset, canvas)
@@ -137,7 +137,7 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
     jobs[job_id] = job
     asyncio.create_task(workflow.run_job(job, backend, work, image=img, audio=aud, width=w, height=h, steps=steps or 3, seed=seed,
                                          pins=pins, vf=vf, prompt=prompt, shot=shot, vocal_lock=vocal_lock,
-                                         clip_seconds=clip_seconds))
+                                         clip_seconds=clip_seconds, ref_crop=ref_crop))
     return job.to_dict()
 
 

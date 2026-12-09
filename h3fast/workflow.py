@@ -84,8 +84,9 @@ def build_prompt(prompt: str = "", shot: str = "") -> str:
 
 
 def crop_to_aspect(src: Path, dst: Path, width: int, height: int) -> Path:
-    """参照画像をキャンバスの縦横比に中央で切り出す(元の解像度のまま)。ref2va は参照の縦横比で構図を再現するので、
-    これが無いと縦長キャンバスで顔が小さくなる(15.26)。"""
+    """参照画像をキャンバスの縦横比に中央で切り出す(元の解像度のまま)。r-n-v 由来(参照=顔、縦長キャンバスで顔を大きく保つ)。
+    汎用には向かない: 正方形の全身画を 16:9 に切ると頭と足が落ち、モデルは欠けた顔を補って顔アップへ流れる(2026-12-09 実測、
+    movie-server は切らずに渡して流れない)。既定では使わず、ref_crop=True のときだけ。"""
     img = Image.open(src).convert("RGB")
     w, h = img.size
     ratio = width / height
@@ -204,12 +205,17 @@ async def run_t2va_job(job: JobState, backend, work: Path, *, prompt: str, secon
 
 async def run_job(job: JobState, backend, work: Path, *, image: Path, audio: Path, width: int, height: int,
                   steps: int, seed: int, pins: str = "", vf: str | None = None, prompt: str = "", shot: str = "",
-                  vocal_lock: bool = False, clip_seconds: float = DEFAULT_CLIP_SECONDS) -> None:
+                  vocal_lock: bool = False, clip_seconds: float = DEFAULT_CLIP_SECONDS, ref_crop: bool = False) -> None:
     """1 本の仕事: 参照(と端点)を用意 → 音声を分割 → チャンクを順に生成(前の本のデコードと重なるのはバックエンド任せ)→ 結合。
     pins: "" = 固定なし(既定、公式の ref2va と同じ)/ "ends" = 最初の本の先頭と最後の本の末尾を参照画像で固定 /
-    "all" = 全チャンクの先頭・末尾を固定(r-n-v 由来。被写体を参照の姿勢へ戻すので、動きのある内容には向かない)。"""
+    "all" = 全チャンクの先頭・末尾を固定(r-n-v 由来。被写体を参照の姿勢へ戻すので、動きのある内容には向かない)。
+    ref_crop: 参照をキャンバスの縦横比に中央で切ってから渡す(r-n-v 由来。既定 off = 公式・movie-server と同じく切らずに渡す)。"""
     try:
-        ref = crop_to_aspect(image, work / "reference.png", width, height)
+        if ref_crop:
+            ref = crop_to_aspect(image, work / "reference.png", width, height)
+        else:
+            ref = work / "reference.png"
+            Image.open(image).convert("RGB").save(ref)
         if pins not in PINS:
             raise ValueError(f"pins は {PINS} から: {pins}")
         wav = to_wav(audio, work / "audio.wav")

@@ -52,6 +52,7 @@
       <div class="row">
         <label>ショット(本文に足す)<select name="shot"><option value="">足さない</option><option value="full">全身</option><option value="waist">腰上</option><option value="chest">胸上</option></select></label>
         <label class="row"><input type="checkbox" name="vocal_lock"> 音声潜在を固定(発話の口の同期向け)</label>
+        <label class="row"><input type="checkbox" name="ref_crop"> 参照をキャンバスの縦横比に切る(全身画では頭が落ちて顔アップへ流れる。既定 off)</label>
         <label>参照画像で固定<select name="pins"><option value="">しない</option><option value="ends">最初の先頭と最後の末尾</option><option value="all">全チャンクの先頭・末尾</option></select></label>
         <label class="row"><input type="checkbox" name="nr"> hqdn3d</label>
       </div>
@@ -128,7 +129,7 @@ document.addEventListener("drop", e => {
 f.addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(f);
-  fd.set("pins", f.pins.value); fd.set("nr", f.nr.checked); fd.set("shot", f.shot.value); fd.set("vocal_lock", f.vocal_lock.checked);
+  fd.set("pins", f.pins.value); fd.set("nr", f.nr.checked); fd.set("shot", f.shot.value); fd.set("vocal_lock", f.vocal_lock.checked); fd.set("ref_crop", f.ref_crop.checked);
   if (!fd.get("audio") || !fd.get("audio").size) fd.delete("audio");
   if (!fd.get("image") || !fd.get("image").size) fd.delete("image");
   if (!f.steps.value) fd.delete("steps");
