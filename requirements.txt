@@ -1,4 +1,6 @@
-# 2026-12-08 時点で動作確認した版(RTX PRO 6000 / CUDA 12.8 / sm_120)。diffusers は開発版(モジュラー H3)なので固定する。
+# 2026-12-08 時点で動作確認した版(RTX PRO 6000 / CUDA 12.8 / sm_120)。入れ方は README「インストール」。
+# diffusers は開発版(モジュラー H3)で PyPI に無い: pip install "git+https://github.com/huggingface/diffusers.git@d5baa4fb548294f47dbca49890abd4b291204c60"
+# torch は cu128 の wheel を明示(--index-url https://download.pytorch.org/whl/cu128)。sageattention 2.2.0 は sm_120 向けの自前ビルド wheel。
 torch==2.9.0
 diffusers==0.40.0.dev0
 transformers==5.14.1
@@ -13,6 +15,10 @@ numpy==2.2.6
 pillow==10.4.0
 fastapi==0.104.1
 uvicorn==0.24.0
+python-multipart==0.0.6
+httpx==0.28.1
+psutil==7.2.2
+torchao==0.17.0
 # Sol-H3-VAE 高速エンジン(Blackwell 専用、--pre が要る)
 flash-attn-4==4.0.0b42
 quack-kernels==0.6.5

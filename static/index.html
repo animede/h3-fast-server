@@ -5,126 +5,208 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>h3-fast-engine demo</title>
 <style>
+  * { box-sizing: border-box; }
   body { font-family: system-ui, sans-serif; margin: 0; background: #0b1020; color: #e8ecf5; }
-  main { max-width: 960px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; grid-template-columns: 340px 1fr; }
-  h1 { grid-column: 1 / -1; font-size: 18px; margin: 0 0 4px; }
-  form { display: grid; gap: 10px; align-content: start; }
-  label { display: grid; gap: 4px; font-size: 13px; color: #aab4cc; }
-  input, select, textarea, button { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid #3a4666; background: #121a30; color: #e8ecf5; }
-  textarea { min-height: 70px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; grid-template-columns: minmax(320px, 440px) minmax(0, 1fr); align-items: start; }
+  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } }
+  h1 { grid-column: 1 / -1; font-size: 17px; margin: 0; line-height: 1.4; }
+  h1 small { font-weight: normal; color: #aab4cc; font-size: 13px; }
+  form { display: grid; gap: 10px; align-content: start; min-width: 0; }
+  fieldset { border: 1px solid #243052; border-radius: 10px; padding: 10px 12px 12px; margin: 0; display: grid; gap: 10px; min-width: 0; }
+  legend { color: #aab4cc; font-size: 12px; padding: 0 6px; }
+  label { display: grid; gap: 4px; font-size: 13px; color: #aab4cc; min-width: 0; }
+  label.inline { display: flex; gap: 6px; align-items: center; }
+  input, select, textarea, button { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid #3a4666; background: #121a30; color: #e8ecf5; min-width: 0; width: 100%; }
+  input[type=checkbox] { width: auto; }
+  textarea { min-height: 70px; resize: vertical; }
   button { background: #2f6df6; border: 0; cursor: pointer; padding: 10px; }
   button:disabled { opacity: .5; }
-  .row { display: flex; gap: 12px; align-items: center; }
-  video { width: 100%; max-height: 70vh; background: #000; border-radius: 10px; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  td, th { padding: 4px 6px; border-bottom: 1px solid #243052; text-align: left; }
-  .ok { color: #7ee787; } .ng { color: #ff7b72; } .run { color: #ffd866; }
-  #log { font-size: 12px; color: #aab4cc; white-space: pre-wrap; }
-  .drop { padding: 12px; border: 1px dashed #516785; border-radius: 10px; background: #0a1220; cursor: pointer; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+  .row > label { flex: 1 1 130px; }
+  .row > label.narrow { flex: 0 1 110px; }
+  .hint { font-size: 12px; color: #8a96b3; line-height: 1.5; }
+  .drop { padding: 10px 12px; border: 1px dashed #516785; border-radius: 10px; background: #0a1220; cursor: pointer; }
   .drop.over { border-color: #2f6df6; background: #13214a; }
   .drop input { display: none; }
-  .drop .name { color: #e8ecf5; font-size: 13px; }
-.muted{color:#888;font-size:0.9em}
+  .drop .name { color: #e8ecf5; font-size: 13px; word-break: break-all; }
+  .muted { color: #8a96b3; font-size: 12px; }
+  section { min-width: 0; display: grid; gap: 10px; }
+  video { width: 100%; max-height: 70vh; background: #000; border-radius: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  td, th { padding: 4px 6px; border-bottom: 1px solid #243052; text-align: left; white-space: nowrap; }
+  .ok { color: #7ee787; } .ng { color: #ff7b72; } .run { color: #ffd866; }
+  #log { font-size: 12px; color: #aab4cc; white-space: pre-wrap; word-break: break-all; }
+  #links a { margin-right: 12px; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
-  <h1>h3-fast-engine demo — MiniMax-H3 を常駐させて 1 本数秒(形は 32 の倍数で自由、t2va は 14.37 秒まで)</h1>
+  <h1>h3-fast-engine demo <small>— MiniMax-H3 を 32GB に常駐させて 1 本数秒。t2va / ref2va / fl2va、形は 32 の倍数で自由、1 本 14.37 秒まで、数珠つなぎで 120 秒まで</small></h1>
   <form id="f">
-    <div class="row">
-      <label>モード<select name="mode"><option value="t2va">t2va: 文章 → 映像 + 音声</option><option value="ref2va">ref2va: 参照画像(+ 音声)→ 動画</option><option value="fl2va">fl2va: 最初・最後のコマ → 動画</option></select></label>
-      <label>画角<select name="preset"><option value="">自由入力 →</option></select></label>
-      <label>キャンバス<input name="canvas" list="canvases" value="352x640" style="width:90px"><datalist id="canvases"><option>352x640</option><option>640x352</option><option>448x768</option><option>768x448</option><option>576x1024</option><option>1024x576</option></datalist></label>
-      <span id="prep" class="muted"></span>
-      <label>画質<select name="quality"><option value="fast">fast: 評価 2 / 4 回、CRF 23(既定)</option><option value="high">high: 評価 4 / 6 回、CRF 16</option></select></label>
-      <label>seed<input type="number" name="seed" value="1004" style="width:90px"></label>
-      <label>評価回数<input type="number" name="steps" placeholder="既定" min="2" max="9" style="width:60px"></label>
-    </div>
-    <label>プロンプト(場面・動き・音。公式形式はそのまま、平文は公式の形に包む。ref2va では被写体の見た目・背景・構図を具体的に。空だと二重像が出やすい。t2va / fl2va で空行で区切ると本ごとの文になり、本数 = 文の数で長さを等分)<textarea name="prompt" placeholder="A red vintage car drives along a coastal road at golden hour, camera follows from a low angle. Engine hum and ocean waves."></textarea></label>
-    <div>
-      <label>長さ(秒。14.37 を超えると 7.25 秒以内の本に分けて数珠つなぎ、合計 120 まで。ref2va では音声も文章も無いときの長さ)<input type="number" name="seconds" value="5" step="0.1" min="2.3" max="120" style="width:80px"></label>
-    </div>
-    <div class="fl2va-only" hidden>
-      <label class="drop" data-for="image">最初のコマ(任意。最後だけでも可)— ここにドロップ、またはクリック
+    <fieldset>
+      <legend>共通</legend>
+      <div class="row">
+        <label>モード<select name="mode">
+          <option value="t2va">t2va: 文章 → 映像 + 音声</option>
+          <option value="ref2va">ref2va: 参照画像(1〜複数枚、音声は任意)→ 動画</option>
+          <option value="fl2va">fl2va: 最初・最後のコマ(どちらか一方でも可)→ 動画</option>
+        </select></label>
+        <label>画質<select name="quality">
+          <option value="fast">fast: 評価 2 回(ref2va)/ 4 回、CRF 23</option>
+          <option value="high">high: 評価 4 回(ref2va)/ 6 回、CRF 16</option>
+        </select></label>
+      </div>
+      <div class="row">
+        <label>画角<select name="preset"><option value="">自由入力 →</option></select></label>
+        <label class="narrow">キャンバス<input name="canvas" list="canvases" value="352x640"><datalist id="canvases"><option>352x640</option><option>640x352</option><option>448x768</option><option>768x448</option><option>576x1024</option><option>1024x576</option><option>704x1280</option><option>1280x704</option></datalist></label>
+        <label class="narrow">seed<input type="number" name="seed" value="1004"></label>
+        <label class="narrow">step(任意)<input type="number" name="steps" placeholder="段の既定" min="2" max="9"></label>
+      </div>
+      <div id="prep" class="muted"></div>
+      <label>プロンプト<textarea name="prompt" placeholder="A red vintage car drives along a coastal road at golden hour, camera follows from a low angle. Engine hum and ocean waves."></textarea>
+        <span class="hint" id="prompt-hint"></span></label>
+      <div class="row">
+        <label class="narrow">長さ(秒)<input type="number" name="seconds" value="5" step="0.01" min="2.3" max="120"></label>
+        <label class="narrow">1 本の上限(秒)<input type="number" name="clip_seconds" value="7.25" step="0.01" min="2.3" max="14.37"></label>
+        <label class="inline" style="flex:1 1 120px"><input type="checkbox" name="nr"> hqdn3d(ノイズ除去)</label>
+      </div>
+      <div class="hint" id="plan"></div>
+    </fieldset>
+
+    <fieldset class="only-fl2va" hidden>
+      <legend>fl2va</legend>
+      <label class="drop">最初のコマ(任意)— ドロップ、またはクリック
         <input type="file" name="image" accept="image/*"><span class="name"></span></label>
-      <label class="drop" data-for="last_image">最後のコマ(任意)— ここにドロップ、またはクリック
+      <label class="drop">最後のコマ(任意)— ドロップ、またはクリック
         <input type="file" name="last_image" accept="image/*"><span class="name"></span></label>
-      <label>端点の合わせ方<select name="keyframe_fit"><option value="pad">収めて余白をぼかし(既定)</option><option value="cover">中央で切る</option><option value="stretch">引き伸ばす(公式)</option></select></label>
-    </div>
-    <div class="ref2va-only" hidden>
-      <label class="drop" data-for="image">参照画像(1 枚か複数枚。順に &lt;Picture 1&gt;, &lt;Picture 2&gt;, …。複数は Ctrl で選ぶか、まとめてドロップ)— ここにドロップ、またはクリックして選択
+      <label>端点の合わせ方<select name="keyframe_fit">
+        <option value="pad">pad: 全体を収めて余白をぼかし(既定)</option>
+        <option value="cover">cover: 中央で切る</option>
+        <option value="stretch">stretch: 引き伸ばす(公式の既定。縦横比が違うと歪む)</option>
+      </select></label>
+      <div class="hint">白背景の静止画を最初のコマだけで渡すと 2 コマ目から場面を作る。構図を保つなら最後のコマも渡す(同じ画でループ)か、背景のある画を使う。</div>
+    </fieldset>
+
+    <fieldset class="only-ref2va" hidden>
+      <legend>ref2va</legend>
+      <label class="drop">参照画像(1 枚か複数枚。順に &lt;Picture 1&gt;, &lt;Picture 2&gt;…。複数は Ctrl で選ぶか、まとめてドロップ)
         <input type="file" name="image" accept="image/*" multiple><span class="name"></span></label>
-      <label class="drop" data-for="audio">音声ファイル(wav / mp3、任意)— ここにドロップ、またはクリック。無ければ下の文章を TTS。文章も無ければ画像だけで作り、音も H3 が作る
+      <label class="drop">音声(wav / mp3、任意)— 無ければ下の文章を TTS。どちらも無ければ画像だけで作り、音も H3 が作る
         <input type="file" name="audio" accept="audio/*"><span class="name"></span></label>
-      <label>文章(AivisSpeech で読み上げ)<textarea name="text" placeholder="音声ファイルが無いときに使います"></textarea></label>
+      <label>文章(AivisSpeech で読み上げ、任意)<textarea name="text" placeholder="音声ファイルが無いときに使います"></textarea></label>
       <div class="row">
         <label>ショット(本文に足す)<select name="shot"><option value="">足さない</option><option value="full">全身</option><option value="waist">腰上</option><option value="chest">胸上</option></select></label>
-        <label class="row"><input type="checkbox" name="vocal_lock"> 音声潜在を固定(発話の口の同期向け)</label>
-        <label class="row"><input type="checkbox" name="ref_crop"> 参照をキャンバスの縦横比に切る(全身画では頭が落ちて顔アップへ流れる。既定 off)</label>
-        <label>参照画像で固定<select name="pins"><option value="">しない</option><option value="ends">最初の先頭と最後の末尾</option><option value="all">全チャンクの先頭・末尾</option></select></label>
-        <label class="row"><input type="checkbox" name="nr"> hqdn3d</label>
+        <label>参照画像で固定(pins)<select name="pins"><option value="">しない</option><option value="ends">最初の先頭と最後の末尾</option><option value="all">全チャンクの先頭・末尾</option></select></label>
       </div>
-    </div>
+      <label class="inline"><input type="checkbox" name="vocal_lock"> 音声潜在を固定(発話の口の同期向け)</label>
+      <label class="inline"><input type="checkbox" name="ref_crop"> 参照をキャンバスの縦横比に切る(全身画では頭が落ちて顔アップへ流れる。既定 off)</label>
+      <div class="hint">参照には背景のある画を使う。白背景の参照は 1 本(7.25 秒)を超えると 2 本目以降で場面が変わる。</div>
+    </fieldset>
+
     <button id="go" type="submit">生成</button>
     <div id="log"></div>
   </form>
   <section>
     <video id="v" controls playsinline></video>
-    <table id="t"><thead><tr><th>#</th><th>秒</th><th>状態</th><th>denoise</th><th>decode</th><th>合計</th><th>経過</th></tr></thead><tbody></tbody></table>
+    <div id="links"></div>
+    <table id="t"><thead><tr><th>#</th><th>秒</th><th>状態</th><th>denoise</th><th>decode</th><th>合計</th><th>mp4</th></tr></thead><tbody></tbody></table>
   </section>
 </main>
 <script>
 const f = document.getElementById("f"), go = document.getElementById("go"), log = document.getElementById("log");
-const v = document.getElementById("v"), tb = document.querySelector("#t tbody");
+const v = document.getElementById("v"), tb = document.querySelector("#t tbody"), links = document.getElementById("links");
+const MAX_CLIP = 14.37, MIN_CLIP = 2.3, MAX_TOTAL = 120;
 let timer = null, t0 = 0;
-// モードで入力欄を切り替える
+
+// ---- モードで欄と説明を切り替える
+const HINTS = {
+  t2va: "場面・動き・音を英語で。公式形式はそのまま、平文は公式の形に包む。空行で区切ると本ごとの文になり、本数 = 文の数で長さを等分する。",
+  fl2va: "コマから続く動きを書く。空行で区切ると本ごとの文(1 本目は最初のコマから、最後の本は最後のコマへ)。一度きりの出来事は本ごとに分けて書く。",
+  ref2va: "被写体の見た目・背景・構図を具体的に。空だと場面を作って二重像が出やすい。本ごとの文は無い(全チャンク同じ文)。",
+};
 function syncMode() {
   const m = f.mode.value;
-  f.querySelector(".ref2va-only").hidden = m !== "ref2va"; f.querySelector(".fl2va-only").hidden = m !== "fl2va";
+  for (const fs of f.querySelectorAll("fieldset[class^=only-]")) fs.hidden = !fs.classList.contains("only-" + m);
+  document.getElementById("prompt-hint").textContent = HINTS[m];
+  updatePlan();
 }
-f.mode.addEventListener("change", syncMode); syncMode();
-// 形・長さを変えた時点で Sol の実行体を作っておく(/api/prepare)。初めての形は自動調整で 40〜90 秒かかる
+f.mode.addEventListener("change", syncMode);
+
+// ---- 本の割り方の見込み(API と同じ規則)
+function promptParts() {
+  if (f.mode.value === "ref2va") return [];
+  return f.prompt.value.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
+}
+function updatePlan() {
+  const sec = Number(f.seconds.value) || 0, clip = Math.min(Number(f.clip_seconds.value) || 7.25, MAX_CLIP);
+  const parts = promptParts(); const el = document.getElementById("plan");
+  if (f.mode.value === "ref2va") {
+    const n = Math.ceil(sec / clip);
+    el.textContent = `音声があれば静かな所で ${clip}s 以内に分割。無ければ ${sec}s を ${n} 本(各 ${(sec / n).toFixed(2)}s)に等分し、本ごとに独立に作る。`;
+    return;
+  }
+  if (parts.length > 1) {
+    const each = sec / parts.length;
+    const ng = each > MAX_CLIP ? `各本 ${each.toFixed(2)}s は上限 ${MAX_CLIP}s を超える(文を増やすか長さを減らす)` : each < MIN_CLIP ? `各本 ${each.toFixed(2)}s は下限 ${MIN_CLIP}s を下回る` : "";
+    el.textContent = `本ごとの文 ${parts.length} 本 × ${each.toFixed(2)}s。2 本目以降は前の本の最後のコマから続ける。` + (ng ? " ⚠ " + ng : "");
+  } else if (sec <= MAX_CLIP) {
+    el.textContent = `1 本 ${sec}s。`;
+  } else {
+    const n = Math.ceil(sec / clip);
+    el.textContent = `${sec}s を ${n} 本(各 ${(sec / n).toFixed(2)}s)に等分し、前の本の最後のコマから続ける数珠つなぎ(同じ文)。`;
+  }
+}
+for (const el of [f.seconds, f.clip_seconds, f.prompt]) el.addEventListener("input", updatePlan);
+
+// ---- 形・長さを変えた時点で Sol の実行体を作っておく(/api/prepare)。初めての形は自動調整で 40〜90 秒
 const prep = document.getElementById("prep");
 let prepTimer = null;
 async function prepare() {
-  const fd = new FormData(); fd.set("canvas", f.canvas.value); fd.set("seconds", f.seconds.value || "7.25");
-  prep.textContent = "準備中...";
+  const fd = new FormData(); fd.set("canvas", f.canvas.value);
+  fd.set("seconds", String(Math.min(Number(f.seconds.value) || 7.25, Math.min(Number(f.clip_seconds.value) || 7.25, MAX_CLIP))));
+  prep.textContent = "Sol の実行体を準備中...";
   const r = await fetch("/api/prepare", {method: "POST", body: fd});
   if (!r.ok) { prep.textContent = "準備失敗: " + await r.text(); return; }
   const j = await r.json();
-  prep.textContent = `準備済み ${j.width}x${j.height} T=${j.pad_t}(${j.sol_build_s.toFixed(1)}s)`;
+  prep.textContent = `準備済み ${j.width}x${j.height} T=${j.pad_t}(${j.sol_build_s.toFixed(1)}s、常駐 ${j.allocated_gb ?? "?"}GB)`;
 }
 function schedulePrepare() { clearTimeout(prepTimer); prepTimer = setTimeout(prepare, 600); }
-f.canvas.addEventListener("change", schedulePrepare); f.seconds.addEventListener("change", schedulePrepare);
-// 画角のプリセット(/api/presets): 選ぶとキャンバスに生成の形が入り、書き出しは配信サイズ(out)に拡縮される。予算外のものは選べない
-let presetMax = null;
+for (const el of [f.canvas, f.seconds, f.clip_seconds]) el.addEventListener("change", schedulePrepare);
+
+// ---- 画角のプリセット(/api/presets)。選ぶとキャンバスに生成の形が入り、書き出しは配信サイズに拡縮される。予算外は選べない
 fetch("/api/presets").then(r => r.json()).then(list => {
   for (const p of list) {
     const o = document.createElement("option"); o.value = p.id;
     const same = p.canvas === p.out;
-    o.textContent = `${p.aspect} ${p.long_edge}(${p.out}${same ? "" : "、生成 " + p.canvas}${p.max_seconds ? "、〜" + p.max_seconds + "s" : "、予算外"})`;
+    o.textContent = `${p.aspect} ${p.long_edge}(${p.out}${same ? "" : "、生成 " + p.canvas}${p.max_seconds ? "、1 本 〜" + p.max_seconds + "s" : "、予算外"})`;
     o.disabled = !p.max_seconds; o.dataset.canvas = p.canvas; o.dataset.max = p.max_seconds || "";
     f.preset.appendChild(o);
   }
 });
 f.preset.addEventListener("change", () => {
   const o = f.preset.selectedOptions[0];
-  if (o && o.dataset.canvas) { f.canvas.value = o.dataset.canvas; presetMax = Number(o.dataset.max); if (Number(f.seconds.value) > presetMax) f.seconds.value = presetMax; }
-  else presetMax = null;
+  if (o && o.dataset.canvas) {
+    f.canvas.value = o.dataset.canvas;
+    const mx = Number(o.dataset.max);
+    if (Number(f.clip_seconds.value) > mx) f.clip_seconds.value = mx;   // 1 本の上限をその形の級に合わせる(長さは数珠つなぎで賄う)
+    updatePlan();
+  }
   schedulePrepare();
 });
-f.canvas.addEventListener("input", () => { f.preset.value = ""; presetMax = null; });
-// ファイル入力: ドラッグ & ドロップ(画面全体へのドロップは、画像なら参照、音声なら音声に振り分ける)
-function setFiles(input, files) {   // 複数可の入力(参照画像)は全部、そうでなければ最初の 1 つ
+f.canvas.addEventListener("input", () => { f.preset.value = ""; });
+
+// ---- ファイル入力: ドラッグ & ドロップ(画面全体へのドロップは、見えているモードの画像欄 / 音声欄へ振り分ける)
+function setFiles(input, files) {
   const dt = new DataTransfer(); for (const fl of (input.multiple ? files : files.slice(0, 1))) dt.items.add(fl); input.files = dt.files;
   input.closest(".drop").querySelector(".name").textContent = [...dt.files].map((fl, i) => `${input.multiple ? "<Picture " + (i + 1) + "> " : ""}${fl.name}(${(fl.size / 1024).toFixed(0)} KB)`).join(" / ");
 }
 document.querySelectorAll(".drop").forEach(zone => {
   const input = zone.querySelector("input");
   input.addEventListener("change", () => { if (input.files.length) setFiles(input, [...input.files]); });
-  zone.addEventListener("dragover", e => { e.preventDefault(); zone.classList.add("over"); });
+  zone.addEventListener("dragover", e => { e.preventDefault(); e.stopPropagation(); zone.classList.add("over"); });
   zone.addEventListener("dragleave", () => zone.classList.remove("over"));
-  zone.addEventListener("drop", e => { e.preventDefault(); zone.classList.remove("over"); if (e.dataTransfer.files.length) setFiles(input, [...e.dataTransfer.files]); });
+  zone.addEventListener("drop", e => { e.preventDefault(); e.stopPropagation(); zone.classList.remove("over"); if (e.dataTransfer.files.length) setFiles(input, [...e.dataTransfer.files]); });
 });
 document.addEventListener("dragover", e => e.preventDefault());
 document.addEventListener("drop", e => {
@@ -132,30 +214,34 @@ document.addEventListener("drop", e => {
   const fls = [...e.dataTransfer.files];
   const imgs = fls.filter(fl => fl.type.startsWith("image/"));
   const auds = fls.filter(fl => fl.type.startsWith("audio/") || /\.(wav|mp3|m4a|ogg|flac)$/i.test(fl.name));
-  const imgInput = [...f.querySelectorAll('input[name="image"]')].find(i => !i.closest("div[hidden]")) || f.querySelector('input[name="image"]');
-  if (imgs.length) setFiles(imgInput, imgs);
-  if (auds.length) setFiles(f.audio, auds);
+  const visible = sel => [...f.querySelectorAll(sel)].find(i => !i.closest("fieldset[hidden]"));
+  const img = visible('input[name="image"]'), aud = visible('input[name="audio"]');
+  if (imgs.length && img) setFiles(img, imgs);
+  if (auds.length && aud) setFiles(aud, auds);
 });
+
+// ---- 送信: 見えている欄だけを組み立てる(モードに無い欄は送らない)
+function buildForm() {
+  const m = f.mode.value, fd = new FormData();
+  fd.set("mode", m); fd.set("canvas", f.canvas.value); fd.set("quality", f.quality.value); fd.set("seed", f.seed.value);
+  fd.set("seconds", f.seconds.value); fd.set("clip_seconds", f.clip_seconds.value); fd.set("nr", f.nr.checked);
+  if (f.preset.value) fd.set("preset", f.preset.value);
+  if (f.steps.value) fd.set("steps", f.steps.value);
+  const parts = promptParts();
+  if (parts.length > 1) { for (const t of parts) fd.append("prompts", t); fd.set("prompt", ""); }
+  else fd.set("prompt", f.prompt.value);
+  const fs = f.querySelector("fieldset.only-" + m);
+  if (fs) {
+    for (const inp of fs.querySelectorAll("input[type=file]")) for (const fl of inp.files) fd.append(inp.name, fl);
+    for (const el of fs.querySelectorAll("select, textarea")) fd.set(el.name, el.value);
+    for (const el of fs.querySelectorAll("input[type=checkbox]")) fd.set(el.name, el.checked);
+  }
+  return fd;
+}
 f.addEventListener("submit", async (e) => {
   e.preventDefault();
-  let fd = new FormData(f);
-  fd.set("pins", f.pins.value); fd.set("nr", f.nr.checked); fd.set("shot", f.shot.value); fd.set("vocal_lock", f.vocal_lock.checked); fd.set("ref_crop", f.ref_crop.checked);
-  if (!fd.get("audio") || !fd.get("audio").size) fd.delete("audio");
-  // 隠れているモードの欄のファイルは送らない
-  const fd2 = new FormData();
-  for (const [k, val] of fd.entries()) { if (!(val instanceof File) || val.size) fd2.append(k, val); }
-  for (const inp of f.querySelectorAll("div[hidden] input[type=file]")) fd2.delete(inp.name);
-  for (const k of [...new Set([...fd.keys()])]) { if (!fd2.has(k) && !(fd.get(k) instanceof File)) fd2.set(k, fd.get(k)); }
-  fd = fd2;
-  if (![...fd.getAll("image")].some(x => x && x.size)) fd.delete("image");
-  if (![...fd.getAll("last_image")].some(x => x && x.size)) fd.delete("last_image");
-  // t2va / fl2va: 本文を空行で区切ると本ごとの文(数珠つなぎの本数 = 文の数)
-  if (f.mode.value !== "ref2va") {
-    const parts = (fd.get("prompt") || "").split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
-    if (parts.length > 1) { fd.delete("prompts"); for (const t of parts) fd.append("prompts", t); }
-  }
-  if (!f.steps.value) fd.delete("steps");
-  go.disabled = true; log.textContent = "投入中..."; tb.innerHTML = ""; v.removeAttribute("src");
+  const fd = buildForm();
+  go.disabled = true; log.textContent = "投入中..."; tb.innerHTML = ""; links.innerHTML = ""; v.removeAttribute("src");
   t0 = performance.now();
   const r = await fetch("/api/jobs", {method: "POST", body: fd});
   if (!r.ok) { log.textContent = "失敗: " + await r.text(); go.disabled = false; return; }
@@ -173,12 +259,17 @@ async function poll(id) {
       <td>${t.denoise_time_s ?? ""}</td><td>${t.decode_time_s ?? ""}</td><td>${t.total_elapsed_s ?? ""}</td>
       <td>${c.status === "done" ? `<a href="/api/jobs/${id}/chunks/${c.index}" target="_blank">mp4</a>` : ""}</td></tr>`;
   }).join("");
-  log.textContent = `${j.status}  経過 ${el}s  チャンク ${j.chunks.filter(c => c.status === "done").length}/${j.chunks.length}` + (j.error ? "\n" + j.error : "");
+  const done = j.chunks.filter(c => c.status === "done").length;
+  log.textContent = `${j.status}  経過 ${el}s  本 ${done}/${j.chunks.length}  job ${id}` + (j.error ? "\n" + j.error : "");
   if (j.status === "done" || j.status === "failed") {
     clearInterval(timer); go.disabled = false;
-    if (j.status === "done") { v.src = `/api/jobs/${id}/video?t=${Date.now()}`; v.play().catch(() => {}); }
+    if (j.status === "done") {
+      v.src = `/api/jobs/${id}/video?t=${Date.now()}`; v.play().catch(() => {});
+      links.innerHTML = `<a href="/api/jobs/${id}/video" download="${id}.mp4">結果 mp4 を保存</a><span class="muted">data/${id}/result.mp4</span>`;
+    }
   }
 }
+syncMode(); updatePlan();
 </script>
 </body>
 </html>

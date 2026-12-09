@@ -13,6 +13,111 @@ MiniMax-H3 を 32GB に常駐させ、文章から映像 + 音声(t2va)を 352×
   [diffusers-movie-server](https://github.com/animede/diffusers-movie-server) で 2026-12 に実測した高速化
   (NVFP4、Sol-H3-VAE、先頭・末尾固定、埋め込みキャッシュ、ブロック compile)を、専用の常駐エンジンとして書き直したもの。
 
+## インストール
+
+### 要件
+
+| 項目 | 内容 |
+|---|---|
+| GPU | Blackwell(sm_120)で VRAM 32GB 以上(RTX 5090 / RTX PRO 系)。Sol の高速エンジン(flash-attn-4 / quack)と SageAttention の wheel が sm_120 専用で、他の GPU は未対応 |
+| ドライバ / CUDA | torch 2.9.0+cu128 が動くドライバ(確認環境: RTX PRO 6000、driver 580、CUDA 12.8 wheel) |
+| OS / Python | Linux、Python 3.12(venv) |
+| ホスト RAM | 64GB 以上(pinned で約 36GiB 常駐: TE 13 + transformer_ref 13 + VAE 5 + Sol の参照本体)。初回のキャッシュ作成は空き 45GB 以上。128GB 推奨 |
+| ディスク | 常用: Sol-H3-VAE 6GB、lightx2v LoRA 6.5GB、MiniMax-H3 の小物、量子化キャッシュ 3 つ 42GB。初回のキャッシュ作成だけ: MiniMax-H3 の text_encoder 66GB、MiniMax-H3-Pruned 38GB、Kijai 12.5GB(作成後は消してよい) |
+| ツール | ffmpeg / ffprobe(libx264)。任意: AivisSpeech(ref2va の文章読み上げ、`TTS_URL` 既定 `http://127.0.0.1:10101`) |
+
+GPU は専有が前提(TTS・LLM・デスクトップ描画の同居は不可)。
+
+### 1. venv と依存
+
+```bash
+cd h3-fast-engine
+python3.12 -m venv venv && venv/bin/pip install --upgrade pip
+venv/bin/pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu128
+venv/bin/pip install "git+https://github.com/huggingface/diffusers.git@d5baa4fb548294f47dbca49890abd4b291204c60"
+venv/bin/pip install <sageattention-2.2.0-cp312-cp312-linux_x86_64.whl>
+venv/bin/pip install comfy-kitchen==0.2.37 --no-deps
+venv/bin/pip install -r requirements.txt --pre
+```
+
+diffusers・SageAttention・comfy-kitchen(依存を引かない)は先に入れる(`requirements.txt` の版指定はその後の確認用)。
+
+- diffusers はモジュラー MiniMax-H3 を含む開発版をコミット固定で入れる(`requirements.txt` の `diffusers==0.40.0.dev0` はその版の表示用。PyPI には無い)。
+- `--pre` は Sol の `flash-attn-4` / `quack-kernels` / `nvidia-cutlass-dsl`(ベータ版)のため。
+- SageAttention 2.2.0 は sm_120 向けの自前ビルドが要る。[diffusers-movie-server](https://github.com/animede/diffusers-movie-server) の
+  `backends/minimax-h3/third_party/wheels/` のビルド済み wheel を入れるか、`VENV_REBUILD.md` の手順でビルドする(`MAX_JOBS=4` でホスト RAM を守る)。
+  無い場合は `h3fast/config.py` の `Profile.attn_backend` を `"native"`(SDPA)にする(未計測、遅くなる)。
+- torchao は 0.17.0 固定(量子化キャッシュの形式がこの版)。torch を 2.11 系に上げない(torchao / SageAttention が壊れる)。
+
+### 2. モデル(初回起動で HF から自動取得)
+
+| 取得元 | 用途 |
+|---|---|
+| `MiniMaxAI/MiniMax-H3` | vae / audio_vae / scheduler / tokenizer / processor(text_encoder 32B は量子化キャッシュから読むので本体は使わない) |
+| `multimodalart/MiniMax-H3-Pruned` | transformer の remote code と config(重みは量子化キャッシュ側。初回のキャッシュ作成時だけ bf16 38GB を使う) |
+| `Efficient-Large-Model/Sol-H3-VAE` | 高速デコーダ(`code/` と重み) |
+| `lightx2v/Minimax-h3-Turbo` | 蒸留 LoRA(ref2va: 8step v1.1 既定 / 4step v1.0、t2va・fl2va: fl2v 4step v1.0) |
+
+モデルと重みはこのリポジトリでは再配布しない。必要なら `huggingface-cli login` を先に。
+
+### 3. 量子化キャッシュ(初回だけ、`scripts/setup_caches.py`)
+
+エンジンは次の 3 つを `H3FAST_PREQUANT_DIR`(既定 `~/diffusers-movie-server/backends/minimax-h3/models/prequant`。別の場所なら環境変数で指す)から読む。
+無ければ起動時に「初回は setup で作る」のエラーで止まる。作るのは同梱の `scripts/setup_caches.py`(diffusers-movie-server は不要):
+
+```bash
+venv/bin/python scripts/setup_caches.py check
+```
+
+```bash
+H3FAST_PREQUANT_DIR=$PWD/models/prequant venv/bin/python scripts/setup_caches.py all
+```
+
+| ディレクトリ | 中身 | 作り方(スクリプトが行う) | 要件 / 時間 |
+|---|---|---|---|
+| `te_bnb-4bit_prune1`(17GB) | MiniMax-H3 の text_encoder(Qwen3-VL-32B)を bnb NF4 に量子化し、H3 が読む層より上(51〜63 層と lm_head)を落とす | `MiniMaxAI/MiniMax-H3` の text_encoder(bf16 66GB、無ければ DL)を 51 層の設定で 4bit 読み込み → `save_pretrained` | GPU 約 18GB、約 40 秒 |
+| `transformer_ref_pruned_ck_nvfp4`(12.5GB) | AdaLN-pruned の transformer_ref を comfy-kitchen NVFP4(QKV は W4A8)に | `multimodalart/MiniMax-H3-Pruned` の transformer_ref(bf16 38GB、無ければ DL)を CPU に置き、層ごとに GPU で量子化 | 空きホスト RAM 45GB 以上、約 35 秒 |
+| `transformer_base_pruned_ck_w4a8`(12.5GB) | Kijai の W4A8 配布物を本プロジェクトの形式に変換 | `Kijai/MiniMax-H3-experimental` の `minimax_h3_fl2va_pruned_w4a8_mixed.safetensors`(12.5GB、無ければ DL。手元にあれば `--kijai-file`)を変換 | GPU 不要、約 2 分(DL 込み) |
+
+GPU 1 枚を単独で使うので、デモは止めてから実行する。出来上がりは diffusers-movie-server が作るものとテンソル単位でビット一致する(2026-12-09 に 3 つとも確認)。
+作成後は bf16 の元(MiniMax-H3 の text_encoder 66GB、MiniMax-H3-Pruned 38GB、Kijai 12.5GB)を HF キャッシュから消してよい(エンジンは読まない)。
+
+### 4. 起動
+
+```bash
+H3FAST_PYTHON=$PWD/venv/bin/python bash run_demo.sh
+```
+
+GUI は `http://127.0.0.1:8795/`、API は同じポートの `/api/jobs`(`h3fast/api.py` の docstring が仕様)。起動は常駐の読み込みと 352×640 / 640×352 の Sol 暖機で
+2〜3 分。初めて使う形は Sol の自動調整に 40〜90 秒かかるので、使う画角を先に通しておくと速い:
+
+```bash
+venv/bin/python scripts/prewarm_presets.py --only 16:9-768,9:16-768
+```
+
+| 環境変数 | 既定 | 意味 |
+|---|---|---|
+| `H3FAST_PYTHON` | movie-server の venv | 使う Python |
+| `H3FAST_BACKEND` | `native` | `native` = 常駐エンジン / `gateway` = movie-server 経由 |
+| `H3FAST_PREQUANT_DIR` | movie-server の `models/prequant` | 量子化キャッシュの置き場 |
+| `H3FAST_PROFILE` | `32gb-blackwell` | 既定の形(352×640)。`32gb-blackwell-landscape` は 640×352 |
+| `H3FAST_LORA_REF` | `8step` | ref2va の蒸留 LoRA(`4step` / `8step`) |
+| `HOST` / `PORT` | `127.0.0.1` / `8795` | 待ち受け |
+| `TTS_URL` / `TTS_SPEAKER_ID` | `http://127.0.0.1:10101` / `888753760` | AivisSpeech(ref2va の文章読み上げ) |
+| `CUDA_VISIBLE_DEVICES` | — | 複数 GPU のときは 1 枚に絞る |
+
+### 5. 動作確認
+
+```bash
+curl -s http://127.0.0.1:8795/api/presets | head -c 300
+```
+
+```bash
+curl -s -X POST http://127.0.0.1:8795/api/jobs -F mode=t2va -F canvas=640x352 -F seconds=5 --form-string "prompt=A small orange cat walks along a sunlit garden path, birds chirping."
+```
+
+返った `id` で `GET /api/jobs/<id>` が `"status": "done"` になれば `GET /api/jobs/<id>/video` が mp4(640×352 の 5 秒で約 7 秒)。出力は `data/<id>/result.mp4`。
+
 ## ライセンス
 
 Apache-2.0(NOTICE 参照)。モデルと重み(MiniMax-H3、Sol-H3-VAE、lightx2v の LoRA など)はそれぞれの条件に従い、

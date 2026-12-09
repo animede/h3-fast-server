@@ -550,3 +550,20 @@ API に `quality`(fast / high)を足した(`config.QUALITY`)。段が決める�
 - 実用の目安: 1280 は ref2va fast の 22 秒 / high の 41 秒が現実的。fl2va / t2va の 1280 は fast でも 45 秒前後で、768 の 3.5 倍。
 - 予算超えの指定(1280×960、1280×704 × 10 秒、1024×576 × 14.37 秒)は、投入後にジョブが failed になっていたのを投入前の 400 にした
   (`api.create_job` で `check_shape`。数珠つなぎは本ごとの長さで検査する)。
+
+### GUI を最新の API に合わせた(2026-12-09 夜)
+
+- 入力欄が 340px 固定の列にあふれて右の動画と重なっていた(`.row` が折り返さず、入力の幅が固定)。列を `minmax(320px, 440px) / minmax(0, 1fr)` に、
+  860px 以下は 1 列に、`.row` を折り返し、入力は幅 100% に。800px・携帯幅で重なり無しを確認。
+- 欄を「共通 / fl2va / ref2va」の fieldset に分け、モードで切り替える。送信は見えている欄だけを組み立てる(`buildForm`)。
+- 足した項目: 1 本の上限(`clip_seconds`)、hqdn3d を共通に、本の割り方の見込み(API と同じ規則で「n 本 × 各 x s」を表示、上限・下限超えは警告)、
+  結果 mp4 の保存リンクと `data/<job>/result.mp4` の場所、画角を選んだときは 1 本の上限をその形の級に合わせる(長さは数珠つなぎで賄う)。
+- 画面経由で ref2va(画像のみ)/ fl2va(最初 + 最後、cover)/ t2va(空行区切りの 2 文 → 2 本)の投入を確認。
+
+### 量子化キャッシュの setup を同梱(2026-12-09 夜)
+
+`scripts/setup_caches.py`(check / all / te / ref / base)。movie-server に依存せず 3 つのキャッシュを作る。te は transformers の bnb NF4 読み込みを
+51 層の config で行って `save_pretrained`、ref は `quant.load_pruned_ref_fresh` → `save_pruned_ref_cache`(`apply_env_defaults` で QKV を W4A8 に残す設定を
+エンジンと揃える)、base は movie-server の `convert_kijai_w4a8.py` の移植。一時ディレクトリに書いてから rename。
+検証: 一時的な置き場に 3 つを作り、movie-server 製の既存キャッシュと突き合わせて全テンソルがビット一致(ref 1387、te 2334、base 1537)、
+base はエンジンの `load_pruned_ref_from_cache` で読めた。時間は ref 35s(量子化 20s)、te 39s(読み込み 26s、GPU 17.5GB)、base 2 分(DL 込み)。
