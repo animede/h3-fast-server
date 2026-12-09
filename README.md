@@ -29,7 +29,7 @@ MiniMax-H3 を 32GB に常駐させ、文章から映像 + 音声(t2va)を 352×
 | ドライバ / CUDA | torch 2.9.0+cu128 が動くドライバ(確認環境: RTX PRO 6000、driver 580、CUDA 12.8 wheel) |
 | OS / Python | Linux、Python 3.12(venv) |
 | ホスト RAM | 64GB 以上(pinned で約 36GiB 常駐: TE 13 + transformer_ref 13 + VAE 5 + Sol の参照本体)。初回のキャッシュ作成は空き 45GB 以上。128GB 推奨 |
-| ディスク | 常用: Sol-H3-VAE 6GB、lightx2v LoRA 6.5GB、MiniMax-H3 の小物、量子化キャッシュ 3 つ 42GB。初回のキャッシュ作成だけ: MiniMax-H3 の text_encoder 66GB、MiniMax-H3-Pruned 38GB、Kijai 12.5GB(作成後は消してよい) |
+| ディスク | 常用: Sol-H3-VAE 6GB、lightx2v LoRA 6.5GB、MiniMax-H3 の小物、量子化キャッシュ 3 つ 42GB。初回のキャッシュ作成だけ: 元の重み(MiniMax-H3 の text_encoder 66GB、MiniMax-H3-Pruned 38GB、Kijai 12.5GB)。`all` を通すと元が全部残るので合計約 160GB、`--delete-source` なら段ごとに消してピーク 83GB |
 | ツール | ffmpeg / ffprobe(libx264)。任意: AivisSpeech(ref2va の文章読み上げ、`TTS_URL` 既定 `http://127.0.0.1:10101`) |
 
 GPU は専有が前提(TTS・LLM・デスクトップ描画の同居は不可)。
@@ -86,7 +86,14 @@ H3FAST_PREQUANT_DIR=$PWD/models/prequant venv/bin/python scripts/setup_caches.py
 | `transformer_base_pruned_ck_w4a8`(12.5GB) | Kijai の W4A8 配布物を本プロジェクトの形式に変換 | `Kijai/MiniMax-H3-experimental` の `minimax_h3_fl2va_pruned_w4a8_mixed.safetensors`(12.5GB、無ければ DL。手元にあれば `--kijai-file`)を変換 | GPU 不要、約 2 分(DL 込み) |
 
 GPU 1 枚を単独で使うので、デモは止めてから実行する。出来上がりは diffusers-movie-server が作るものとテンソル単位でビット一致する(2026-12-09 に 3 つとも確認)。
-作成後は bf16 の元(MiniMax-H3 の text_encoder 66GB、MiniMax-H3-Pruned 38GB、Kijai 12.5GB)を HF キャッシュから消してよい(エンジンは読まない)。
+
+ディスク: 元の重みは消さないので、`all` を通すと元 66 + 38 + 12.5GB と出来上がり 42GB の合計(約 160GB)が要る。`--delete-source` を付けると
+各段の完了後に元を消す(te: text_encoder のシャードだけ、ref: transformer_ref の bf16 シャードだけ、base: Kijai のリポジトリ全体。config や remote code など
+エンジンが起動時に読む小物は残す)ので、ピークは te の段の 66 + 17 = 83GB になる:
+
+```bash
+H3FAST_PREQUANT_DIR=$PWD/models/prequant venv/bin/python scripts/setup_caches.py all --delete-source
+```
 
 ### 4. 起動
 

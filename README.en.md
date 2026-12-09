@@ -29,7 +29,7 @@ The demo GUI (`run_demo.sh`, `http://127.0.0.1:8795/`). Left: inputs (mode, qual
 | Driver / CUDA | A driver that runs torch 2.9.0+cu128 (verified on RTX PRO 6000, driver 580, CUDA 12.8 wheels) |
 | OS / Python | Linux, Python 3.12 (venv) |
 | Host RAM | 64GB or more (about 36GiB stays pinned: TE 13 + transformer_ref 13 + VAE 5 + the Sol reference model). Building the caches the first time needs 45GB free. 128GB recommended |
-| Disk | In use: Sol-H3-VAE 6GB, lightx2v LoRA 6.5GB, the small MiniMax-H3 parts, and the three quantized caches 42GB. Only for the first-time cache build: MiniMax-H3 text_encoder 66GB, MiniMax-H3-Pruned 38GB, Kijai 12.5GB (can be deleted afterwards) |
+| Disk | In use: Sol-H3-VAE 6GB, lightx2v LoRA 6.5GB, the small MiniMax-H3 parts, and the three quantized caches 42GB. Only for the first-time cache build: the source weights (MiniMax-H3 text_encoder 66GB, MiniMax-H3-Pruned 38GB, Kijai 12.5GB). Running `all` keeps every source, so about 160GB in total; with `--delete-source` each is removed after its step and the peak is 83GB |
 | Tools | ffmpeg / ffprobe (libx264). Optional: AivisSpeech (text-to-speech for ref2va, `TTS_URL` default `http://127.0.0.1:10101`) |
 
 The GPU must be dedicated (no TTS, LLM or desktop rendering on the same card).
@@ -86,7 +86,14 @@ H3FAST_PREQUANT_DIR=$PWD/models/prequant venv/bin/python scripts/setup_caches.py
 | `transformer_base_pruned_ck_w4a8` (12.5GB) | Kijai's W4A8 release converted to this project's format | Converts `minimax_h3_fl2va_pruned_w4a8_mixed.safetensors` from `Kijai/MiniMax-H3-experimental` (12.5GB, downloaded if absent; `--kijai-file` if you already have it) | no GPU, about 2 min including download |
 
 The script uses one GPU exclusively, so stop the demo first. The output matches what diffusers-movie-server produces bit for bit, tensor by tensor (all three verified on 2026-12-09).
-After the build, the bf16 sources (MiniMax-H3 text_encoder 66GB, MiniMax-H3-Pruned 38GB, Kijai 12.5GB) can be removed from the Hugging Face cache; the engine does not read them.
+
+Disk: the source weights are not deleted, so running `all` needs the sources (66 + 38 + 12.5GB) plus the outputs (42GB), about 160GB in total. With `--delete-source` each source is removed after its step
+(te: only the text_encoder shards, ref: only the bf16 shards of transformer_ref, base: the whole Kijai repository; the config, remote code and other small files the engine reads at startup are kept),
+so the peak is the te step's 66 + 17 = 83GB:
+
+```bash
+H3FAST_PREQUANT_DIR=$PWD/models/prequant venv/bin/python scripts/setup_caches.py all --delete-source
+```
 
 ### 4. Start
 

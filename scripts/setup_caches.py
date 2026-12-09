@@ -30,6 +30,7 @@
   venv/bin/python scripts/setup_caches.py base --kijai-file /path/to/minimax_h3_fl2va_pruned_w4a8_mixed.safetensors
   venv/bin/python scripts/setup_caches.py ref --force    # 有っても作り直す
   venv/bin/python scripts/setup_caches.py all --prequant /somewhere   # 置き場(= H3FAST_PREQUANT_DIR)
+  venv/bin/python scripts/setup_caches.py all --delete-source         # 各段の完了後に元の bf16 を HF キャッシュから消す(ディスクのピーク 160GB → 83GB)
 
 要件:
   te   : HF キャッシュに MiniMaxAI/MiniMax-H3 の text_encoder(bf16 14 シャード 66GB。無ければダウンロード)。GPU に約 20GB、ディスク 17GB。
@@ -38,6 +39,9 @@
   base : Kijai のファイル(無ければダウンロード 12.5GB)、ディスク 12GB。GPU 不要。
 
 出力は <name>.tmp に書いてから rename する(途中で落ちても壊れたキャッシュが「有効」に見えない)。
+ディスク: 元の重みは消さないので、all を通すと元 66 + 38 + 12.5GB と出来上がり 42GB の合計(約 160GB)が要る。--delete-source を付けると
+各段の完了後に元を消す(te: text_encoder のシャードだけ、ref: transformer_ref の bf16 シャードだけ、base: Kijai のリポジトリ全体。
+config や remote code など、エンジンが起動時に読む小物は残す)ので、ピークは te の段の 66 + 17 = 83GB になる。
 """
 from __future__ import annotations
 
@@ -102,8 +106,39 @@ def _commit(tmp: Path, dst: Path) -> None:
     logger.info("saved: %s (%.2fGB)", dst, _size_gb(dst))
 
 
+def _delete_hf_files(snapshot_dir: Path, patterns: list[str]) -> float:
+    """HF キャッシュの snapshot 内で patterns に合うファイルを、symlink 先の blob ごと消す。戻り値は消した GB。
+    snapshot 以下の symlink と blobs の両方を消すのは、symlink だけ消しても blob(実体)が残るため。"""
+    freed = 0
+    for pat in patterns:
+        for f in sorted(snapshot_dir.glob(pat)):
+            if not (f.is_file() or f.is_symlink()):
+                continue
+            target = f.resolve() if f.is_symlink() else f
+            if target.exists():
+                freed += target.stat().st_size
+                target.unlink()
+            if f.is_symlink():
+                f.unlink()
+    logger.info("deleted %.1fGB under %s (%s)", freed / 1e9, snapshot_dir, ", ".join(patterns))
+    return freed / 1e9
+
+
+def _delete_hf_repo(repo_id: str) -> float:
+    """HF キャッシュのリポジトリ全体(models--org--name)を消す。戻り値は消した GB。"""
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    d = Path(HF_HUB_CACHE) / ("models--" + repo_id.replace("/", "--"))
+    if not d.exists():
+        return 0.0
+    gb = _size_gb(d)
+    shutil.rmtree(d)
+    logger.info("deleted %.1fGB: %s", gb, d)
+    return gb
+
+
 # ---------------------------------------------------------------- TE
-def build_te(dst: Path, device: str) -> None:
+def build_te(dst: Path, device: str, delete_source: bool = False) -> None:
     import torch
     from transformers import AutoModelForImageTextToText, BitsAndBytesConfig, Qwen3VLConfig
 
@@ -122,10 +157,15 @@ def build_te(dst: Path, device: str) -> None:
     _commit(tmp, dst)
     del te
     torch.cuda.empty_cache()
+    if delete_source:
+        from huggingface_hub import snapshot_download
+
+        snap = Path(snapshot_download(C.MODEL_ID, allow_patterns=["text_encoder/config.json"]))   # キャッシュ済みの snapshot の場所を得るだけ
+        _delete_hf_files(snap, ["text_encoder/*.safetensors"])   # config / tokenizer などの小物は残す
 
 
 # ---------------------------------------------------------------- transformer_ref(NVFP4)
-def build_ref(dst: Path, device: str) -> None:
+def build_ref(dst: Path, device: str, delete_source: bool = False) -> None:
     import torch
 
     from h3fast import quant
@@ -147,6 +187,9 @@ def build_ref(dst: Path, device: str) -> None:
     logger.info("ref: done in %.0fs", time.time() - t0)
     del tr
     torch.cuda.empty_cache()
+    if delete_source:
+        # bf16 シャードだけ消す。config.json / remote code / adaln_affine / index はエンジンが起動時に読む(weights=False の snapshot)
+        _delete_hf_files(snapshot, ["transformer_ref/diffusion_pytorch_model-*.safetensors"])
 
 
 # ---------------------------------------------------------------- base(Kijai W4A8 → CKW4A8 state_dict)
@@ -266,14 +309,15 @@ def convert_kijai(src: Path, dst_tmp: Path, pruned_config_dir: Path) -> int:
     return len(out)
 
 
-def build_base(dst: Path, kijai_file: Path | None) -> None:
+def build_base(dst: Path, kijai_file: Path | None, delete_source: bool = False) -> None:
     from huggingface_hub import hf_hub_download
 
     from h3fast import quant
 
     _need_disk(dst, 14 + (0 if kijai_file else 13))
     t0 = time.time()
-    if kijai_file is None:
+    from_hub = kijai_file is None
+    if from_hub:
         logger.info("base: downloading %s/%s (12.5GB) if not cached ...", KIJAI_REPO, KIJAI_FILE)
         kijai_file = Path(hf_hub_download(KIJAI_REPO, KIJAI_FILE))
     cfg_dir = quant.pruned_snapshot_dir(C.PRUNED_REPO, weights=False) / "transformer_ref"   # config.json と adaln_affine だけ(bf16 は要らない)
@@ -281,6 +325,8 @@ def build_base(dst: Path, kijai_file: Path | None) -> None:
     n = convert_kijai(Path(kijai_file), tmp, cfg_dir)
     _commit(tmp, dst)
     logger.info("base: %d tensors converted in %.0fs", n, time.time() - t0)
+    if delete_source and from_hub:   # 手元のファイル(--kijai-file)は消さない
+        _delete_hf_repo(KIJAI_REPO)
 
 
 # ---------------------------------------------------------------- main
@@ -291,6 +337,8 @@ def main() -> None:
     ap.add_argument("--kijai-file", default=None, help="base: 手元にある Kijai の safetensors(無ければ HF から取る)")
     ap.add_argument("--device", default="cuda", help="te / ref の量子化に使う GPU")
     ap.add_argument("--force", action="store_true", help="有っても作り直す")
+    ap.add_argument("--delete-source", action="store_true",
+                    help="各段の完了後に元の bf16 を HF キャッシュから消す(te: text_encoder のシャード、ref: transformer_ref の bf16、base: Kijai)")
     a = ap.parse_args()
     root = Path(a.prequant) if a.prequant else C.PREQUANT_DIR
     targets = {"te": root / C.TE_CACHE_DIR.name, "ref": root / C.REF_CACHE_DIR.name, "base": root / C.BASE_CACHE_DIR.name}
@@ -309,11 +357,11 @@ def main() -> None:
             logger.info("%s: exists, skip (--force で作り直す): %s", name, d)
             continue
         if name == "te":
-            build_te(d, a.device)
+            build_te(d, a.device, a.delete_source)
         elif name == "ref":
-            build_ref(d, a.device)
+            build_ref(d, a.device, a.delete_source)
         else:
-            build_base(d, Path(a.kijai_file) if a.kijai_file else None)
+            build_base(d, Path(a.kijai_file) if a.kijai_file else None, a.delete_source)
     print("done")
 
 
