@@ -32,15 +32,15 @@
   <h1>h3-fast-engine demo — MiniMax-H3 を常駐させて 1 本数秒(形は 32 の倍数で自由、t2va は 14.37 秒まで)</h1>
   <form id="f">
     <div class="row">
-      <label>モード<select name="mode"><option value="t2va">t2va: 文章 → 映像 + 音声</option><option value="ref2va">ref2va: 参照画像 + 音声 → 口の合った動画</option></select></label>
+      <label>モード<select name="mode"><option value="t2va">t2va: 文章 → 映像 + 音声</option><option value="ref2va">ref2va: 参照画像 + 音声 → 動画</option></select></label>
       <label>画角<select name="preset"><option value="">自由入力 →</option></select></label>
       <label>キャンバス<input name="canvas" list="canvases" value="352x640" style="width:90px"><datalist id="canvases"><option>352x640</option><option>640x352</option><option>448x768</option><option>768x448</option><option>576x1024</option><option>1024x576</option></datalist></label>
       <span id="prep" class="muted"></span>
       <label>seed<input type="number" name="seed" value="1004" style="width:90px"></label>
       <label>評価回数<input type="number" name="steps" placeholder="既定" min="2" max="9" style="width:60px"></label>
     </div>
+    <label>プロンプト(場面・動き・音。公式形式はそのまま、平文は公式の形に包む。ref2va では被写体の見た目・背景・構図を具体的に。空だと二重像が出やすい)<textarea name="prompt" placeholder="A red vintage car drives along a coastal road at golden hour, camera follows from a low angle. Engine hum and ocean waves."></textarea></label>
     <div class="t2va-only">
-      <label>プロンプト(場面・動き・音)<textarea name="prompt" placeholder="A red vintage car drives along a coastal road at golden hour, camera follows from a low angle. Engine hum and ocean waves."></textarea></label>
       <label>長さ(秒、14.37 まで。7.25 / 10 / 14.37 の級で Sol の固定長が変わる)<input type="number" name="seconds" value="5" step="0.1" min="2.3" max="14.37" style="width:80px"></label>
     </div>
     <div class="ref2va-only" hidden>
@@ -50,8 +50,9 @@
         <input type="file" name="audio" accept="audio/*"><span class="name"></span></label>
       <label>文章(AivisSpeech で読み上げ)<textarea name="text" placeholder="音声ファイルが無いときに使います"></textarea></label>
       <div class="row">
-        <label>画角<select name="framing"><option value="auto">参照のまま(自動)</option><option value="full">全身</option><option value="medium">胸上</option></select></label>
-        <label class="row"><input type="checkbox" name="pin_all"> 全チャンクの先頭・末尾を固定</label>
+        <label>ショット(本文に足す)<select name="shot"><option value="">足さない</option><option value="full">全身</option><option value="waist">腰上</option><option value="chest">胸上</option></select></label>
+        <label class="row"><input type="checkbox" name="vocal_lock"> 音声潜在を固定(発話の口の同期向け)</label>
+        <label>参照画像で固定<select name="pins"><option value="">しない</option><option value="ends">最初の先頭と最後の末尾</option><option value="all">全チャンクの先頭・末尾</option></select></label>
         <label class="row"><input type="checkbox" name="nr"> hqdn3d</label>
       </div>
     </div>
@@ -127,7 +128,7 @@ document.addEventListener("drop", e => {
 f.addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(f);
-  fd.set("pin_all", f.pin_all.checked); fd.set("nr", f.nr.checked); fd.set("framing", f.framing.value);
+  fd.set("pins", f.pins.value); fd.set("nr", f.nr.checked); fd.set("shot", f.shot.value); fd.set("vocal_lock", f.vocal_lock.checked);
   if (!fd.get("audio") || !fd.get("audio").size) fd.delete("audio");
   if (!fd.get("image") || !fd.get("image").size) fd.delete("image");
   if (!f.steps.value) fd.delete("steps");

@@ -91,12 +91,15 @@ async def index():
 async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: float = Form(5.0),
                      image: UploadFile | None = File(None), audio: UploadFile | None = File(None), text: str = Form(""),
                      canvas: str = Form("352x640"), preset: str = Form(""), steps: int | None = Form(None), seed: int = Form(1004),
-                     pin_all: bool = Form(False), nr: bool = Form(False), framing: str = Form("auto"),
-                     clip_seconds: float = Form(workflow.MAX_CLIP_SECONDS)):
-    """mode=t2va: prompt + seconds → 映像 + 音声(H3 が音声も作る)。mode=ref2va: 参照画像 + 音声(または文章 → TTS)→ 口の合った動画
-    (固定・hqdn3d・画角はトーキングヘッド向けの任意指定、既定 off)。
+                     pins: str = Form(""), nr: bool = Form(False), shot: str = Form(""), vocal_lock: bool = Form(False),
+                     clip_seconds: float = Form(workflow.DEFAULT_CLIP_SECONDS)):
+    """mode=t2va: prompt + seconds → 映像 + 音声(H3 が音声も作る)。mode=ref2va: 参照画像 + 音声(または文章 → TTS)+ prompt → 動画。
+    prompt は H3 公式の形式(t2va は 3 項目、ref2va は 6 セクション)ならそのまま、平文なら公式の形に包む([Shot 1] の本文になる。
+    ref2va で空なら参照の被写体を保つ一文だけ。エンジンは発話・顔の文を足さない)。
+    shot は肯定形のショットサイズの補助(""=足さない / full / waist / chest)。vocal_lock は音声潜在の固定(発話の口の同期向け、既定 off)。
+    pins は参照画像による先頭・末尾の固定(""=なし / ends / all、workflow.run_job 参照)、nr は hqdn3d。いずれも既定 off。
     形は preset(16:9-768 など。配信サイズへ mux で拡縮)か canvas(幅x高さ、32 の倍数)で指定する。preset があれば canvas は無視。
-    ref2va の音声は clip_seconds(既定 14.37 = 1 本の上限)ごとに分けて作る。形との予算は engine が検査する(1280 は 7.25 まで等)。"""
+    ref2va の音声は clip_seconds(既定 7.25、上限 14.37。長い 1 本は中ほどで構図が崩れやすい)ごとに分けて作る。形との予算は engine が検査する(1280 は 7.25 まで等)。"""
     w, h, scale_vf = resolve_canvas(preset, canvas)
     vf = compose_vf("hqdn3d=0:0:4:4" if nr else None, scale_vf)
     job_id = uuid.uuid4().hex[:12]
@@ -105,7 +108,7 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
         if not prompt.strip():
             raise HTTPException(400, "prompt が必要です")
         work.mkdir(parents=True)
-        (work / "prompt.txt").write_text(prompt, encoding="utf-8")
+        (work / "prompt.txt").write_text(workflow.build_t2va_prompt(prompt), encoding="utf-8")
         job = workflow.JobState(job_id)
         jobs[job_id] = job
         asyncio.create_task(workflow.run_t2va_job(job, backend, work, prompt=prompt.strip(), seconds=seconds, width=w, height=h,
@@ -115,11 +118,14 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
         raise HTTPException(400, "mode は t2va / ref2va")
     if image is None:
         raise HTTPException(400, "ref2va には参照画像が必要です")
-    if framing not in workflow.FRAMING:
-        raise HTTPException(400, f"framing は {list(workflow.FRAMING)} から")
+    if shot not in workflow.SHOT:
+        raise HTTPException(400, f"shot は {list(workflow.SHOT)} から")
+    if pins not in workflow.PINS:
+        raise HTTPException(400, f"pins は {list(workflow.PINS)} から")
     if audio is None and not text.strip():
         raise HTTPException(400, "音声ファイルか文章のどちらかが必要です")
     work.mkdir(parents=True)
+    (work / "prompt.txt").write_text(workflow.build_prompt(prompt, shot), encoding="utf-8")
     img = work / f"image{Path(image.filename or 'x.png').suffix or '.png'}"
     img.write_bytes(await image.read())
     if audio is not None:
@@ -130,7 +136,8 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
     job = workflow.JobState(job_id)
     jobs[job_id] = job
     asyncio.create_task(workflow.run_job(job, backend, work, image=img, audio=aud, width=w, height=h, steps=steps or 3, seed=seed,
-                                         pin_all=pin_all, vf=vf, framing=framing, clip_seconds=clip_seconds))
+                                         pins=pins, vf=vf, prompt=prompt, shot=shot, vocal_lock=vocal_lock,
+                                         clip_seconds=clip_seconds))
     return job.to_dict()
 
 

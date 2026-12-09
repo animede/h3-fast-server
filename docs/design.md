@@ -13,7 +13,7 @@ diffusers-movie-server(モード切替・VRAM 級ごとの分岐を持つ)とは
 | モード | 第 1 段は ref2va(参照画像 + 音声の固定)。第 2 段で fl2va / t2va を同じ常駐で |
 | キャンバス | 352×640 と 640×352(第 1 段は 352×640 のみ)。416×768 は後の候補 |
 | クリップ | 7.29 秒以内(Sol の固定長 52 潜在)。長い音声は分割して先頭・末尾の固定でつなぐ |
-| step | ref2va 3 step(評価 2 回、4 step 用 LoRA 強度 0.8)。t2va は 4 step(専用 LoRA が無い) |
+| step | ref2va 3 step(評価 2 回、8 step 用 LoRA v1.1。4 step 用は選択肢)。t2va は 4 step(専用 LoRA が無い) |
 | 量子化 | transformer_ref: NVFP4(Q/K/V は W4A8)。キャッシュは配布せず初回起動で作る(ライセンス確認後に再検討) |
 | TE | Qwen3-VL 32B bnb-4bit・51 層、LM 層はピン留めホストから窓付きストリーム |
 | デコード | Sol-H3-VAE 高速エンジン、形ごとに起動時に構築、fp32 本体は構築後に CPU へ |
@@ -91,8 +91,9 @@ scripts/        setup(依存と重みの取得、量子化キャッシュの作�
 
 ### 未解決(次のセッションで)
 
-1. **全身の参照が顔アップに寄る**(ref2va の口パク学習が顔中心。seed 次第で 6.86s の 8 seed 中 4、5.0s で 3、クリップ全体が寄る)。
-   プロンプト(`framing` auto/medium/full)は蒸留経路(CFG なし)では効かない。
+1. **全身の参照が顔アップに寄る** → 12-09 夜に要因を特定(「顔のアップに寄る要因の切り分け」節)。r-n-v 由来の固定プロンプトが原因で、
+   蒸留経路でもプロンプト(肯定形のショットサイズ)は効く。固定文を外し、プロンプトを呼び出し側の引数にした(同節末尾)。以下は当時の記録。
+   プロンプト(`framing` auto/medium/full)は蒸留経路(CFG なし)では効かない(← 否定形・「Framed exactly like」の文だったため)。
    対策候補を実装済み・未検証: `pins._apply_static_prior`(環境変数 `H3FAST_PRIOR_SIGMAS=0.9,0.8`)— 生成側の映像行を
    端点画像の静止潜在 z で `x = 0.1·z + 0.9·ε` から始め、σ 格子を [0.9, 0.8, 0] に差し替える(評価 2 回のまま)。
    検証手順は `scripts/sweep_prior.sh "0.9,0.8" 1005 1008 1009 1011 1006 1012`(寄った seed 1005/1008/1009/1011 と寄らない 1006/1012 を
@@ -292,3 +293,60 @@ H3 は幅・高さとも 32 の倍数のみ(432 は不可)。7.25s・評価 4 �
   一致しない: 固定潜在が僅かに変わると拡散の揺れが変わる。PSNR 平均 19.8dB)。
 - 14.3s の ref2va 1 本 21.3s の内訳: denoise 11.3s、decode 1.7s(+ 形が変わったときの Sol 作り直し 3.2s)、prepare 2.2s、符号化 1.2s、
   mux 1.2s、切替 0.4s。残りの大物は denoise(345 コマ × 評価 2 回)だけ。
+
+## ref2va が顔のアップに寄る要因の切り分け(2026-12-09 夜)
+
+症状: r-n-v 由来の構成(h3-fast-engine の ref2va)では、全身の参照画像でも極端な顔アップ(目が画面を埋める)になる。
+story-studio や公式の経路では起きない、との指摘を受けて `scripts/probe_drift.py` で条件を変えて比べた(640×480、同じ参照・音声・seed、
+判定は接写シートの目視と `drift_metric` 相関。負の値は極端な寄り、0.3 前後が胸上、0.7 以上で全身)。
+結果は `data/probe-drift-20261209/`(基準・`8step/`・`lora0/`・`w4a8/`・`prompt/`・`prompt2/`)。
+
+**要因ではなかったもの**(どれを変えても極端な寄りのまま): 端点固定の有無、参照の短辺(768/1024)、steps(評価 2〜4 回)、vocal_lock、
+sage ↔ native attention、ck-nvfp4 ↔ ck-w4a8(w4a8 は全身文でも二重像)、TE の patch_embed の Linear 化、キャンバス(1280×704 でも同じ)。
+
+**要因**は 2 つ:
+
+1. **プロンプトに「肯定形のショットサイズ」が無い。** r-n-v の `_PROMPT_BASE` + 「Framed exactly like the reference image, the same
+   camera distance」は、モデルにとって画角の指定になっていない。LoRA を外して 8 回評価しても r-n-v 文は極端な寄り(K)、中立文は胸上(L)、
+   「Full body shot: the whole body from head to feet stays visible…」を足した文だけが全身(M、相関 0.74)。`_PROMPT_BASE` の文ごとの
+   切り分け(V〜Y)では「to the camera, front-facing or three-quarter view」も「No hand gestures … exaggerated facial expressions」の否定列挙も、
+   それぞれ単独で中立文を極端な寄りへ変え、どちらか片方を抜いても寄る。発話・リップシンクの文はそれ自体が「顔の寄り」を含意し、参照画像の
+   構図は弱くしか効かない。story-studio は肯定形のショットサイズ(「Medium shot from the waist up」等)を必ず書き、
+   否定形は逆効果と明記し(`dialogue_prompt.py`)、それでも寄りカットは 4 本に 1 本崩れるので顔の高さを測って seed を変えて作り直している
+   (`facecheck.py`、顔の高さ 0.6 超で寄りすぎ)。
+2. **4 step 用 LoRA(lightx2v ref2v 4step v1.0 768p)の顔への引き。** 全身文(I)でも 2 回評価では顔アップと全身の二重像になる。
+   同じ 2 回評価でも **8 step 用 v1.1** なら全身文で二重像なく全身(相関 0.34、目視で全身)。開発ノート 15.20 の
+   「4 step 用は 3 seed 中 2 seed で顔が寄る」と一致。なお story-studio の既定 LoRA は Pika Flex(renoise 6 回評価)で lightx2v 4 step
+   ではない(`H3_LORAS["standard"]`)。
+
+**位置づけの確認(ユーザー)**: このエンジンは実時間用ではなく「汎用の H3 高速生成エンジン(プリセット)」のデモで、参照に顔があるとは
+限らない。よって顔検出や発話前提の対策は取らず、次のように改めた(同日実装):
+
+- **ref2va のプロンプトは呼び出し側の引数**(`/api/jobs` の `prompt`)。エンジンは発話・顔の文を足さない。空なら
+  `workflow.DEFAULT_REF_PROMPT`(参照の被写体を保つ一文)だけ。`shot`(""/full/waist/chest)は肯定形のショットサイズを本文の末尾に
+  足す補助で、既定は足さない。r-n-v の固定文は `scripts/probe_drift.py` に記録用に残した。
+- **LoRA はプロファイルの選択肢** `Profile.lora_ref`(`config.LORA_REF_FILES`: 4step = 最速だが寄りやすい / 8step v1.1 = 同じ 2 回評価で
+  構図を守る)。環境変数 `H3FAST_LORA_REF` で切り替える。**既定は 8step**(12-09 夜、ユーザー判断。4step は H3FAST_LORA_REF=4step)。
+- **`vocal_lock` は既定 off**(`/api/jobs` の `vocal_lock`。音声が発話のときだけの任意指定)。
+- **参照画像による先頭・末尾の固定も任意** `pins`(""=なし(既定、公式と同じ)/ ends = 最初の本の先頭と最後の本の末尾 / all = 全チャンク)。
+  従来は常に両端を固定していた(r-n-v の「参照の姿勢に戻す」約束事で、動きのある内容には向かない)。hqdn3d(`nr`)も任意。
+- 実機(デモ経路、640×480、全身の参照、shot=full、固定なし、vocal_lock なし)の結果:
+  - **クリップ長が残りの要因**。8 step 用 LoRA で 7.25 秒 × 2 本(seed 8 / 1004)は全身を最後まで保つ(`data/4c0537a622e3`、`df1a401ac0ee`)。
+    同じ条件で 14.37 秒 1 本(seed 8、`5272341d12e2`)は中ほどで顔アップとの二重像になる。4 step 用 + 両端固定の 14.37 秒(seed 1004)も
+    中ほどで胸上へ寄って戻る。345 コマではプロンプトの効きが途中で薄れる。
+  - 探索(`probe-drift-20261209/z`、7.25 秒、seed 8)では、デモの短い文(DEFAULT_REF_PROMPT + shot=full)の方が、発話の文を含む
+    P_FULL より二重像が少ない(短辺 768 で最も安定)。`drift_metric` の相関は背景の違いで負になるので、判定は接写シートの目視。
+  - **8step を既定にして再試行**(seed 1004、`data/f0a16d858e1b` ほか): shot=full + 7.25 秒 × 2 本は 2 本とも全身を保つ。
+    shot=full でも 14.37 秒 1 本は中ほどで寄る(seed 1004 / 8 とも)。shot 無し(中立文だけ)は 7.25 秒でも 1 本目が顔アップ、2 本目が胸上。
+    → **ref2va の既定クリップ長を 7.25 に戻した**(`workflow.DEFAULT_CLIP_SECONDS`。14.37 は `clip_seconds` で指定可)。
+  - **プロンプトの形式が公式でないのが原因では(ユーザー)** → 公式の 6 セクション形式(`skills_cache/h3-prompt-writing/ref-en.txt`、
+    <Subject 1> / <Picture 1> / <Audio 1>、[Shot 1])で書いた 4 本(`data/7aa43da2f845` ほか): 14.37 秒 1 本でも seed 1004 / 8 とも
+    全身が最後まで保たれ、白背景も参照どおり。**構図の語を入れない公式形式(`19957bf7c142`)でも保たれた**(薄い二重像は残る)。
+    平文は 3/3 で崩れたので、形式そのものが主因。
+    → `workflow.build_prompt` は、公式形式でなければ公式の 6 セクションに包む(平文と shot の一文は [Shot 1] の本文)。
+    t2va も同様に 3 項目(`build_t2va_prompt`)。公式形式はそのまま通す。
+  - 包んだ既定文の実機(14.37 秒、seed 1004 / 8): 被写体は最後まで保たれるが、**文なし(「参照どおりに映る」の一文だけ)では顔アップの
+    薄い二重像が重なる**(`f6c948cf286d`、`97daca06d67d`)。shot=full を足すときれい(`2fcbeb02e8e1`)。呼び出し側が平文で被写体を具体的に
+    書いた場合(髪・服・背景・立ち位置、`0265871b603d` / `d2fb045c50cf`)は手書きの公式形式と同等にきれい。
+    **使い方の指針: 被写体と構図を具体的に平文で書けばよい(エンジンが公式形式に包む)。既定文だけに頼らない。**
+    t2va の平文も包んで正常(`1b4038fc84a5`)。

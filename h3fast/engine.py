@@ -82,7 +82,7 @@ class FastEngine:
         snapshot = quant.pruned_snapshot_dir(C.PRUNED_REPO, weights=False)
         tr = quant.load_pruned_ref_from_cache(C.REF_CACHE_DIR, snapshot, DEVICE, 256, quant=p.quant)
         pipe.transformer_ref = tr
-        lora_path = hf_hub_download(C.LORA_REPO, C.LORA_FILE_REF)
+        lora_path = hf_hub_download(C.LORA_REPO, p.lora_file_ref)
         n = lora.apply_diffusers_turbo_lora(tr, lora_path, lora.resolve_turbo_lora_scale(lora.detect_turbo_lora_format(lora_path), lora_path))
         tr.set_attention_backend(p.attn_backend)
         quant.compile_transformer_blocks(tr)
@@ -197,8 +197,11 @@ class FastEngine:
     def generate_ref2va(self, *, prompt: str, image: Path, audio: Path, seconds: float, seed: int, out: Path,
                         first_frame: Image.Image | None = None, last_frame: Image.Image | None = None,
                         steps: int | None = None, video_vf: str | None = None, mute: bool = False,
-                        width: int | None = None, height: int | None = None) -> dict:
-        """参照画像 1 枚 + 音声(vocal_lock で固定)→ mp4。先頭・末尾は指定画像で固定できる(トーキングヘッド向けの任意指定)。"""
+                        width: int | None = None, height: int | None = None,
+                        vocal_lock: bool = False, ref_short_edge: int | None = None) -> dict:
+        """参照画像 1 枚 + 音声 → mp4。先頭・末尾は指定画像で固定できる(任意)。
+        vocal_lock=True は音声潜在を参照の音声で固定する(発話の口の同期向け、r-n-v 由来。既定は公式の ref2va と同じく固定しない)。
+        ref_short_edge は参照画像の短辺(既定 Profile.ref_short_edge)。"""
         from diffusers.modular_pipelines import PipelineState
         from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3AudioReference, MiniMaxH3ImageReference
         from diffusers.modular_pipelines.minimax_h3.before_denoise import (
@@ -224,6 +227,7 @@ class FastEngine:
             torch.cuda.reset_peak_memory_stats(DEVICE)
 
         references = [MiniMaxH3ImageReference.from_file(str(image)), MiniMaxH3AudioReference.from_file(str(audio))]
+        pipe.register_to_config(reference_image_short_edge=int(ref_short_edge or p.ref_short_edge))
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock:
             timings["queue_wait_s"] = round(time.time() - t_start, 3)   # 前の本を待った時間(符号化の時間に混ぜない)
@@ -255,7 +259,7 @@ class FastEngine:
             # 参照の符号化(latent cache)、先頭・末尾固定の符号化、音声の固定
             t1 = time.time()
             state = self._encode_window(state, first_frame, last_frame); mark("encode_window")
-            vl = pins._build_vocal_lock_latents(pipe, references, actual_num_frames); mark("vocal_lock")
+            vl = pins._build_vocal_lock_latents(pipe, references, actual_num_frames) if vocal_lock else None; mark("vocal_lock")
             if vl is not None:
                 state.set("audio_latents", vl)
             _, state = MiniMaxH3Ref2VAPrepareLayoutStep()(pipe, state)

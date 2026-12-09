@@ -24,10 +24,10 @@ class GatewayBackend:
 
     async def generate_ref2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int, seed: int,
                               ref_id: str, audio_id: str, first_frame_id: str | None, last_frame_id: str | None,
-                              video_vf: str | None) -> dict:
+                              video_vf: str | None, vocal_lock: bool = False) -> dict:
         body = {"backend": "h3", "mode": "ref2v",
                 "params": {"prompt": prompt, "width": width, "height": height, "seconds": seconds, "steps": steps, "seed": seed},
-                "extra": {"reference_image_short_edge": 768, "vocal_lock": True},
+                "extra": {"reference_image_short_edge": 768, "vocal_lock": vocal_lock},
                 "asset_ids": [ref_id, audio_id], "auto_load": True, "preset": self.preset}
         for key, aid in (("first_frame_index", first_frame_id), ("last_frame_index", last_frame_id)):
             if aid is None:

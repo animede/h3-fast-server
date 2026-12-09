@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 class NativeBackend:
     def __init__(self, profile: str | None = None, data_dir: Path | None = None):
-        self.profile = C.PROFILES[profile or os.getenv("H3FAST_PROFILE", "32gb-blackwell")]
+        self.profile = C.resolve_profile(profile)
         self.engine = FastEngine(self.profile)
         self.assets = (data_dir or Path(os.getenv("H3FAST_DATA_DIR", "data"))) / "_assets"
         self.assets.mkdir(parents=True, exist_ok=True)
@@ -40,13 +40,14 @@ class NativeBackend:
 
     async def generate_ref2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int, seed: int,
                               ref_id: str, audio_id: str, first_frame_id: str | None, last_frame_id: str | None,
-                              video_vf: str | None) -> dict:
+                              video_vf: str | None, vocal_lock: bool = False) -> dict:
         out = self.assets / f"out-{uuid.uuid4().hex}.mp4"
         first = Image.open(self._paths[first_frame_id]) if first_frame_id else None
         last = Image.open(self._paths[last_frame_id]) if last_frame_id else None
         res = await asyncio.to_thread(
             self.engine.generate_ref2va, prompt=prompt, image=self._paths[ref_id], audio=self._paths[audio_id], width=width, height=height,
-            seconds=seconds, seed=seed, out=out, first_frame=first, last_frame=last, steps=steps, video_vf=video_vf)
+            seconds=seconds, seed=seed, out=out, first_frame=first, last_frame=last, steps=steps, video_vf=video_vf,
+            vocal_lock=vocal_lock)
         return {"video_url": str(out), "timings": _timings(res)}
 
     async def generate_t2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int | None, seed: int,

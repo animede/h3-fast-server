@@ -9,7 +9,13 @@ from pathlib import Path
 MODEL_ID = "MiniMaxAI/MiniMax-H3"
 PRUNED_REPO = "multimodalart/MiniMax-H3-Pruned"
 LORA_REPO = "lightx2v/Minimax-h3-Turbo"
-LORA_FILE_REF = "minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors"
+# ref2va の蒸留 LoRA(Profile.lora_ref で選ぶ。H3FAST_LORA_REF で上書き): (ファイル, 強度)
+#   4step: 2 回評価で最速。被写体(顔)に寄りやすく、全身を明記しても二重像が出る seed がある(design.md「顔のアップに寄る要因」)
+#   8step: 同じ 2 回評価で構図を守る(肯定形のショットサイズに従う)。強度は metadata の alpha/rank
+LORA_REF_FILES = {
+    "4step": ("minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors", 0.05),     # metadata 0.0625 × 0.8
+    "8step": ("minimax_h3_ref2v_turbo_8step_v1.1_768p_bf16.safetensors", 0.0625),
+}
 LORA_FILE_BASE = "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors"   # t2va / fl2va 用(t2v 専用の蒸留 LoRA は無い)
 FPS = 24
 VIDEO_SHIFT_REF = 12.0    # ref2v 768p LoRA は配布既定のまま
@@ -39,10 +45,18 @@ class Profile:
     quant: str = "ck-nvfp4"             # transformer_ref
     base_quant: str = "ck-w4a8"         # transformer(base)。NVFP4 化は bf16 pruned base の取得が要る(段階 B)
     nvfp4_keep_w4a8_layers: str = "attn.to_q,attn.to_k,attn.to_v"
-    lora_scale: float = 0.05            # metadata の 0.0625 × 0.8
+    lora_ref: str = "8step"             # LORA_REF_FILES のキー(2026-12-09: 構図を守る 8step を既定に。4step は H3FAST_LORA_REF=4step)
     attn_backend: str = "sage"
     video_vf: str | None = None         # 既定はフィルタ無し(hqdn3d はトーキングヘッド向けの任意指定)
     te_stream_window: int = 2
+
+    @property
+    def lora_file_ref(self) -> str:
+        return LORA_REF_FILES[self.lora_ref][0]
+
+    @property
+    def lora_scale(self) -> float:
+        return LORA_REF_FILES[self.lora_ref][1]
 
     def pad_t_for(self, seconds: float) -> int:
         """この長さのクリップを復号する Sol の固定長 T(長さの級)。"""
@@ -65,6 +79,19 @@ PROFILES = {
     "32gb-blackwell": Profile("32gb-blackwell", 352, 640),
     "32gb-blackwell-landscape": Profile("32gb-blackwell-landscape", 640, 352),
 }
+
+
+def resolve_profile(name: str | None = None) -> Profile:
+    """H3FAST_PROFILE(既定 32gb-blackwell)のプロファイルに、環境変数の上書き(H3FAST_LORA_REF = 4step / 8step)を当てる。"""
+    import dataclasses
+
+    prof = PROFILES[name or os.getenv("H3FAST_PROFILE", "32gb-blackwell")]
+    lora_ref = os.getenv("H3FAST_LORA_REF", "").strip()
+    if lora_ref:
+        if lora_ref not in LORA_REF_FILES:
+            raise ValueError(f"H3FAST_LORA_REF は {list(LORA_REF_FILES)} から: {lora_ref}")
+        prof = dataclasses.replace(prof, lora_ref=lora_ref)
+    return prof
 
 # 量子化キャッシュ・TE キャッシュの置き場。当面は diffusers-movie-server のものを共用する(配布しない前提、設計 §決めたこと)。
 PREQUANT_DIR = Path(os.getenv("H3FAST_PREQUANT_DIR", str(Path.home() / "diffusers-movie-server/backends/minimax-h3/models/prequant")))
