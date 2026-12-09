@@ -567,3 +567,23 @@ API に `quality`(fast / high)を足した(`config.QUALITY`)。段が決める�
 エンジンと揃える)、base は movie-server の `convert_kijai_w4a8.py` の移植。一時ディレクトリに書いてから rename。
 検証: 一時的な置き場に 3 つを作り、movie-server 製の既存キャッシュと突き合わせて全テンソルがビット一致(ref 1387、te 2334、base 1537)、
 base はエンジンの `load_pruned_ref_from_cache` で読めた。時間は ref 35s(量子化 20s)、te 39s(読み込み 26s、GPU 17.5GB)、base 2 分(DL 込み)。
+
+### 起動のピーク VRAM を 35.8 → 22.7GB に(2026-12-09 夜)
+
+読み込み順が VAE → TE → ref → base → Sol だったため、Sol の初回構築(fp32 本体 6.5GB + bf16 実行体 + 暖機の作業領域、一時 +15.7GB)が
+base 20GB の上に乗り、起動のピークが PyTorch 35.8GB(nvidia-smi 約 38GB)。96GB の機械では露見しなかったが 32GB では起動で溢れる。
+TE の bnb 読み込みも一時 +17.5GB(読み込み後は diet + stream で 0.34GB)。どちらも「その時点の常駐」に足されるので、常駐が無いうちに
+TE → Sol(VAE は CPU のまま、config だけ使う)→ VAE(乗せてすぐ park)→ ref → base の順にし、TE 読み込み後に `empty_cache`。
+
+| 順 | PyTorch ピーク | nvidia-smi(読み込み中の最大) |
+|---|---|---|
+| 旧: VAE → TE → ref → base → Sol | 35.8GB | 約 38GB |
+| VAE → Sol → TE → ref → base | 31.1GB(TE 読み込みが Sol 13.7GB の上に乗る) | 32.5GB |
+| TE → Sol → VAE → ref → base | 27.9GB(ref 読み込みが VAE 5.8GB の上に乗る) | — |
+| **TE → Sol → VAE(即 park)→ ref → base** | **22.7GB(= 常駐。一時ピークなし)** | **24.6GB** |
+
+起動時間は 52s で変わらず(Sol 7.5s、TE 19.6s、ref 9.3s、base 12.1s)。暖機(ref2va + t2va)のピークは変わらず encode_window 26.8GB、
+nvidia-smi では 30.7GB(PyTorch 外が約 4GB: CUDA コンテキスト、Sol / sage のカーネル、cuBLAS 作業領域)。
+32GB の実機での確認は未。nvidia-smi 基準で 768 級の生成は 30.7GB(余裕 1.3〜1.9GB)、1280×704 は PyTorch 28.8GB なので nvidia-smi では 32GB を
+超える可能性が高く、32GB 級では 1280 は「要確認」とする。
+

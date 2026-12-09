@@ -65,19 +65,9 @@ class FastEngine:
         # 短いクリップ(2.3s)を通すため、パイプラインの最小尺を下げる(移植元の _MMP.min_duration と同じ)
         from diffusers.modular_pipelines.minimax_h3.modular_pipeline import MiniMaxH3ModularPipeline as _MMP
         _MMP.min_duration = property(lambda self, _v=p.min_seconds: _v)
-        # VAE(参照・端点・音声の符号化用。デコードは Sol)。video VAE は fp16 + autocast encode(移植元 H3_VIDEO_VAE_FP16)
-        pipe.load_components(names=["vae", "audio_vae"], dtype=torch.float32)
-        pipe.vae = pipe.vae.to(torch.float16)
-        _orig_encode = pipe.vae.encode
-
-        def _fp16_autocast_encode(sample, *args, **kwargs):
-            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=sample.is_cuda):
-                return _orig_encode(sample, *args, **kwargs)
-
-        pipe.vae.encode = _fp16_autocast_encode
-        pipe.vae.to(DEVICE); pipe.audio_vae.to(DEVICE)
-        pipe.audio_vae.set_attention_backend("native")
-        t_vae = time.time(); logger.info("vae/audio_vae resident on GPU (%.1fs). %s", t_vae - t0, _gpu())
+        # 読み込みの順番は起動のピーク VRAM で決める(2026-12-09 実測): TE の bnb 読み込みは一時 +17.5GB、Sol の構築は一時 +15.7GB。
+        # どちらも「その時点の常駐」に乗るので、常駐が無いうちに TE、次に Sol(VAE は CPU のまま)、その後 VAE → ref → base。
+        # 旧順(VAE → TE → ref → base → Sol)はピーク 35.8GB、Sol を VAE の直後にしても 31.1GB で 32GB に収まらなかった。
         # TE(bnb-4bit・51 層のキャッシュ)→ diet → LM 層をピン留めホストへ(窓付きストリーム)
         if not (C.TE_CACHE_DIR / "config.json").exists():
             raise RuntimeError(f"TE の量子化キャッシュがありません: {C.TE_CACHE_DIR}(初回は setup で作る)")
@@ -88,7 +78,28 @@ class FastEngine:
         if os.getenv("H3_TE_PATCH_LINEAR", "1") == "1":
             te_stream._patch_embed_as_linear(te)   # vision tower の patch_embed(bf16 Conv3d の素朴経路 7〜14s)→ Linear 0.1ms
         pinned = te_stream.apply_te_stream(te, window=p.te_stream_window, min_free_ram_gb=10.0)
-        t_te = time.time(); logger.info("text_encoder resident (diet + stream %.2fGiB pinned, %.1fs). %s", pinned, t_te - t_vae, _gpu())
+        torch.cuda.empty_cache()   # 読み込み中に確保した一時領域(reserved 約 21GB)を返す
+        t_te = time.time(); logger.info("text_encoder resident (diet + stream %.2fGiB pinned, %.1fs). %s", pinned, t_te - t0, _gpu())
+        # VAE(参照・端点・音声の符号化用。デコードは Sol)。video VAE は fp16 + autocast encode(移植元 H3_VIDEO_VAE_FP16)
+        pipe.load_components(names=["vae", "audio_vae"], dtype=torch.float32)
+        pipe.vae = pipe.vae.to(torch.float16)
+        _orig_encode = pipe.vae.encode
+
+        def _fp16_autocast_encode(sample, *args, **kwargs):
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=sample.is_cuda):
+                return _orig_encode(sample, *args, **kwargs)
+
+        pipe.vae.encode = _fp16_autocast_encode
+        # Sol(高速エンジン、事前構築、fp32 本体は構築後に実行体と重みを共有)。VAE はまだ CPU(config だけ使う)
+        self.sol = sol._SolDecodeVAE(pipe.vae.config, DEVICE)
+        self.sol._runner = None
+        self.sol.pad_classes = tuple(t for _sec, t in p.length_classes)   # 長さの級(クリップの T 以上の最小の固定長に詰める)
+        t_sol = time.time(); logger.info("Sol resident (%.1fs). %s", t_sol - t_te, _gpu())
+        pipe.vae.to(DEVICE); pipe.audio_vae.to(DEVICE)
+        pipe.audio_vae.set_attention_backend("native")
+        self._vae_park = _PinnedPark("vae", pipe.vae)
+        self._vae_park.park()   # 符号化の窓でだけ戻す(常駐 −4.85GiB)。ref / base を読む前に降ろして起動のピークを 28 → 23GB に
+        t_vae = time.time(); logger.info("vae/audio_vae resident (video VAE parked) (%.1fs). %s", t_vae - t_sol, _gpu())
         # transformer_ref(NVFP4 キャッシュ)→ turbo LoRA → attention backend → ブロック compile
         if not (C.REF_CACHE_DIR / "config.json").exists():
             raise RuntimeError(f"transformer_ref の量子化キャッシュがありません: {C.REF_CACHE_DIR}(初回は setup で作る)")
@@ -99,7 +110,7 @@ class FastEngine:
         n = lora.apply_diffusers_turbo_lora(tr, lora_path, lora.resolve_turbo_lora_scale(lora.detect_turbo_lora_format(lora_path), lora_path))
         tr.set_attention_backend(p.attn_backend)
         quant.compile_transformer_blocks(tr)
-        t_tr = time.time(); logger.info("transformer_ref resident (LoRA %d layers, compiled, %.1fs). %s", n, t_tr - t_te, _gpu())
+        t_tr = time.time(); logger.info("transformer_ref resident (LoRA %d layers, compiled, %.1fs). %s", n, t_tr - t_vae, _gpu())
         # transformer(base、t2va / fl2va 用)。32GB では ref と同居させないので、ref を pinned へ退避してから読む
         self._ref_park = _PinnedPark("transformer_ref", tr); self._ref_park.park()
         if not (C.BASE_CACHE_DIR / "config.json").exists():
@@ -113,13 +124,7 @@ class FastEngine:
         self._base_park = _PinnedPark("transformer", base)
         self._variant = "base"; pipe.scheduler.set_shift(C.VIDEO_SHIFT_BASE)
         t_b = time.time(); logger.info("transformer (base) resident (LoRA %d layers, compiled, %.1fs; ref parked). %s", nb, t_b - t_tr, _gpu())
-        # Sol(高速エンジン、事前構築、fp32 本体は構築後に CPU へ)
-        self.sol = sol._SolDecodeVAE(pipe.vae.config, DEVICE)
-        self.sol._runner = None
-        self.sol.pad_classes = tuple(t for _sec, t in p.length_classes)   # 長さの級(クリップの T 以上の最小の固定長に詰める)
         pins._install_last_pin_hook()
-        self._vae_park = _PinnedPark("vae", pipe.vae)
-        self._vae_park.park()   # 符号化の窓でだけ戻す(常駐 −4.85GiB)
         self.pipe = pipe; self.loaded = True
         logger.info("engine ready in %.1fs. %s", time.time() - t0, _gpu())
         torch.cuda.reset_peak_memory_stats(DEVICE)  # 以後の peak_vram_gb は生成のもの(読み込み時の一時ピークを含めない)
