@@ -584,6 +584,15 @@ TE → Sol(VAE は CPU のまま、config だけ使う)→ VAE(乗せてすぐ p
 
 起動時間は 52s で変わらず(Sol 7.5s、TE 19.6s、ref 9.3s、base 12.1s)。暖機(ref2va + t2va)のピークは変わらず encode_window 26.8GB、
 nvidia-smi では 30.7GB(PyTorch 外が約 4GB: CUDA コンテキスト、Sol / sage のカーネル、cuBLAS 作業領域)。
-32GB の実機での確認は未。nvidia-smi 基準で 768 級の生成は 30.7GB(余裕 1.3〜1.9GB)、1280×704 は PyTorch 28.8GB なので nvidia-smi では 32GB を
-超える可能性が高く、32GB 級では 1280 は「要確認」とする。
+GPU 全体の使用量(nvidia-smi。この機械の GPU 0 には他プロセスの 2,022MiB が常に乗っているので差し引く。エンジンのログは 1e9 の GB、
+nvidia-smi は MiB なので GiB に揃える):
+
+| 局面 | PyTorch 確保(ログ) | GPU 全体(エンジン分、GiB) | 32GB 級(31.8GiB)に |
+|---|---|---|---|
+| 起動ピーク | 22.7GB = 21.2GiB | 22.1GiB | 収まる |
+| 768 級の生成(暖機 ref2va の encode_window) | 26.8GB = 25.0GiB | 28.0GiB | 収まる(余裕 3.8GiB) |
+| 704×1280 t2va 6.67s | 28.8GB = 26.8GiB | 32.8GiB(35,622MiB − 2,022) | **収まらない** |
+
+PyTorch 外(CUDA コンテキスト、Sol / sage / cutlass のカーネルと作業領域、確保済み未使用)は 768 級で 3GiB、1280 で 6GiB。
+1280 を 32GB に入れるならこの 6GiB の内訳(reserved と allocated の差か、ライブラリの作業領域か)を測るところから。32GB の実機は未確認。
 
