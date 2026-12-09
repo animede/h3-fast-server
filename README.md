@@ -7,6 +7,10 @@ MiniMax-H3 を 32GB に常駐させ、文章から映像 + 音声(t2va)を 352×
 1 本(7.25 秒)を超えると 2 本目以降で構図が変わる(fl2va の最初のコマだけでも同じ)。白背景で長くするなら fl2va で最後のコマも与える。
 実写・無生物・風景はアニメ人物と同じに動く(docs/design.md の検証)。形は 32 の倍数なら自由(768×448 で 12 秒、1024×576 で 24 秒、1024×768 で 35 秒、1280×704 で 43 秒)、長さは 14.37 秒まで。配信の標準サイズ(長辺 640 / 768 / 1024 / 1280 × 16:9・4:3・縦)はプリセット(`/api/presets`)で選び、書き出しで配信サイズに合わせる。
 
+![デモ GUI: t2va で 9:16 1280、本ごとの文 2 本 × 10 秒の数珠つなぎ、画質 high](docs/img/demo-gui.png)
+
+デモ GUI(`run_demo.sh`、`http://127.0.0.1:8795/`)。左が入力(モード・画質・画角・プロンプト・長さと、モードごとの欄)、右が結果と本ごとの時間。
+
 - 状態: **着手(2026-12-08)**。設計は [docs/design.md](docs/design.md)。
 - 最初の対象 GPU: 32GB Blackwell(RTX 5090 / RTX PRO 系)。24GB 級・非 Blackwell は後。
 - 出自: [Realtime_Narration_Video](https://github.com/animede/Realtime_Narration_Video) と
