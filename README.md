@@ -118,7 +118,24 @@ curl -s -X POST http://127.0.0.1:8795/api/jobs -F mode=t2va -F canvas=640x352 -F
 
 返った `id` で `GET /api/jobs/<id>` が `"status": "done"` になれば `GET /api/jobs/<id>/video` が mp4(640×352 の 5 秒で約 7 秒)。出力は `data/<id>/result.mp4`。
 
-## ライセンス
+## ライセンスとクレジット
 
-Apache-2.0(NOTICE 参照)。モデルと重み(MiniMax-H3、Sol-H3-VAE、lightx2v の LoRA など)はそれぞれの条件に従い、
-このリポジトリは再配布しない(初回起動で取得する)。
+このリポジトリのコードは Apache License 2.0(`LICENSE`、`NOTICE`)。著作権は YUZUKI (animede)。各ソースファイルの先頭に表記がある。
+
+**クレジット表記のお願い**: このエンジンやその派生物を使った成果物・サービス・記事・論文などで、可能な範囲で
+「h3-fast-engine by YUZUKI (animede) — https://github.com/animede/h3-fast-engine」のような表記をしていただけると助かります。
+これは任意のお願いで、Apache License 2.0 が与える権利を制限したり条件を加えたりするものではありません(`NOTICE` の商用利用の連絡のお願いも同じ)。
+
+モデル・重み・外部ライブラリはこのリポジトリでは再配布せず、それぞれの条件に従います(初回起動と setup で取得する):
+
+| 名前 | 用途 |
+|---|---|
+| [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) | 本体(text_encoder / VAE / audio VAE / scheduler) |
+| [multimodalart/MiniMax-H3-Pruned](https://huggingface.co/multimodalart/MiniMax-H3-Pruned) | AdaLN-pruned の transformer(remote code と bf16) |
+| [Kijai/MiniMax-H3-experimental](https://huggingface.co/Kijai/MiniMax-H3-experimental) | base(t2va / fl2va)の W4A8 量子化済み重み |
+| [Efficient-Large-Model/Sol-H3-VAE](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 高速デコーダ |
+| [lightx2v/Minimax-h3-Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo) | 蒸留 LoRA(4 / 8 step) |
+| [diffusers](https://github.com/huggingface/diffusers)(モジュラー MiniMax-H3) | パイプライン |
+| [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen)、[SageAttention](https://github.com/thu-ml/SageAttention)、[bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes)、[torchao](https://github.com/pytorch/ao) | 量子化カーネル・注意 |
+
+`h3fast/` の多くは同じ作者の [diffusers-movie-server](https://github.com/animede/diffusers-movie-server)(Apache-2.0)からの移植で、各ファイルの docstring に移植元を記す。

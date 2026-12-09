@@ -1,3 +1,16 @@
+# Copyright 2026 YUZUKI (animede)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """ref2va の参照プレフィックスの符号化(781 トークンで 10.7s)の内訳(2026-12-09)。
 TE(Qwen3-VL 32B、bnb 4bit、51 層、LM 層は pinned ホストから窓付きストリーム)だけを engine と同じ手順で作り、
 (a) processor、(b) vision tower 単体、(c) LM の層ごとの時間(待ち vs 計算)、(d) 窓の幅・ストリーム無しとの比較 を測る。

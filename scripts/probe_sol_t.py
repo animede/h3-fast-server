@@ -1,3 +1,16 @@
+# Copyright 2026 YUZUKI (animede)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Sol 実行体の T(クリップ長)を変えたときの構築時間(2026-12-09)。352×640 で T=52(7.29s)/71(10s)/106(15s)。
 1 回目は JIT 込み、2 回目は同プロセスの再構築。別プロセスで再実行すれば Triton のディスクキャッシュの効きが分かる。
 使い方: venv/bin/python scripts/probe_sol_t.py [T ...]"""

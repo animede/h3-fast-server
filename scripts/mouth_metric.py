@@ -1,3 +1,16 @@
+# Copyright 2026 YUZUKI (animede)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """全身構図(352x640、端点固定)の口の動きの指標: 口の領域の暗さ m(t) と音声の RMS 包絡 a(t)(24fps)の相関(±2 コマのずれで最大)、
 口の動きの大きさ(m の標準偏差)、目元のちらつき(目の領域の隣接コマ差の平均)、背景の白さ(上の両隅の平均輝度)、
 人物の外側の帯の最暗コマ(side、白背景で ≈253、二重露光で 240 未満)、目元の 2 階差分(d2)。構図が寄ったクリップには使えない(口の位置が固定前提)。

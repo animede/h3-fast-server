@@ -1,3 +1,16 @@
+# Copyright 2026 YUZUKI (animede)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """形(解像度)を変えたときの t2va の時間と VRAM(2026-12-09)。長辺 768 / 1024 を標準にできるかの実測。
 各形を 2 回(1 回目は Sol の未知の形の JIT を含む、2 回目が定常)。最後に現行 352×640 を同条件で 1 本。
 使い方: venv/bin/python scripts/probe_shapes.py <out_dir> [WxH ...]   (GPU0 を単独で使う。デモは止めておく)

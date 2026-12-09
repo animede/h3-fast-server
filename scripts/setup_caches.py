@@ -1,4 +1,17 @@
 #!/usr/bin/env python
+# Copyright 2026 YUZUKI (animede)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """h3-fast-engine の量子化キャッシュ(初回だけ)を、diffusers-movie-server 無しで作る。
 
 エンジンは起動時に次の 3 つを `H3FAST_PREQUANT_DIR`(既定 ~/diffusers-movie-server/backends/minimax-h3/models/prequant)から読む:

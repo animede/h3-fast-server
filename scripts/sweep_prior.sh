@@ -1,4 +1,17 @@
 #!/bin/bash
+# Copyright 2026 YUZUKI (animede)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 # 静止プライア・寄りの検知とやり直しの検証: $1 = H3FAST_PRIOR_SIGMAS("" で従来)、残り = seeds。
 # 環境変数 H3FAST_DRIFT_PROBE=1(1 回目の x0 と端点の類似度をログ)、H3FAST_DRIFT_RETRY=N、H3FAST_DRIFT_MIN_COS をデモへ渡す。デモ(:8795)を再起動して同じ音声を回し、逸脱指標を出す。
 # 例: scripts/sweep_prior.sh "0.9,0.8" 1005 1008 1009 1011 1006 1012   (前 4 つは従来で寄った seed、後 2 つは寄らなかった seed)
