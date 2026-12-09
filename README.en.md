@@ -3,7 +3,7 @@
 [日本語](README.md)
 
 A video generation engine (workflow + API + MCP) built around one idea: keep all of MiniMax-H3 resident at fixed shapes and return a clip in seconds.
-MiniMax-H3 stays resident in 32GB of VRAM. Text to video + audio (t2va) at 352×640 for 7.25 s takes about 8 s. Reference image(s) to video (ref2va; one or several images, audio optional — without audio H3 generates the sound too; the prompt is supplied by the caller) takes about 4 s per 7.29 s clip. First/last frame to video (fl2va; either frame alone is fine) at 768×448 for 7.25 s takes about 13 s. For t2va / fl2va beyond 14.37 s the engine chains clips, starting each one from the last frame of the previous clip (up to 120 s in total; `prompts` gives one prompt per clip). Quality is chosen with `quality` = fast (default) / high (roughly twice the evaluations and CRF 16; at 768×448 × 7.25 s ref2va goes 9→14 s, fl2va 13→19 s, same VRAM). 1280×704 is limited to 7.25 s: ref2va fast 22 s / high 41 s, fl2va and t2va fast about 45 s, peak 28.8GB (PyTorch allocation; the whole GPU measures 32.8GiB, so **1280 does not fit a 32GB card**; it needs a 48GB-class GPU or larger).
+MiniMax-H3 stays resident in 32GB of VRAM. Text to video + audio (t2va) at 352×640 for 7.25 s takes about 8 s. Reference image(s) to video (ref2va; one or several images, audio optional — without audio H3 generates the sound too; the prompt is supplied by the caller) takes about 4 s per 7.29 s clip. First/last frame to video (fl2va; either frame alone is fine) at 768×448 for 7.25 s takes about 13 s. For t2va / fl2va beyond 14.37 s the engine chains clips, starting each one from the last frame of the previous clip (up to 120 s in total; `prompts` gives one prompt per clip). Quality is chosen with `quality` = fast (default) / high (roughly twice the evaluations and CRF 16; at 768×448 × 7.25 s ref2va goes 9→14 s, fl2va 13→19 s, same VRAM). 1280×704 is limited to 7.25 s: ref2va fast 22 s / high 41 s, fl2va and t2va fast about 45 s, peak 28.8GB (26.8GiB of PyTorch allocation; it passes with the allocation capped at 30GiB, so it is expected to fit a 32GB card).
 
 Usage note: **use reference images and first frames that have a background.** H3 reads a plain white background as "no background" and invents a scene, so beyond one clip (7.25 s) the composition changes from the second clip on (the same happens with fl2va given only a first frame). For longer white-background videos, give fl2va the last frame as well.
 Photographs, objects and landscapes behave the same as anime characters (verified in docs/design.md). Any shape that is a multiple of 32 works (768×448 in 12 s, 1024×576 in 24 s, 1024×768 in 35 s, 1280×704 in 43 s), up to 14.37 s per clip. Standard delivery sizes (long edge 640 / 768 / 1024 / 1280 × 16:9, 4:3 and portrait) are selected through presets (`/api/presets`) and the output is scaled to the delivery size at mux time.
@@ -25,7 +25,7 @@ The demo GUI (`run_demo.sh`, `http://127.0.0.1:8795/`). Left: inputs (mode, qual
 
 | Item | Details |
 |---|---|
-| GPU | Blackwell (sm_120) with 32GB VRAM or more (RTX 5090 / RTX PRO). The Sol fast engine (flash-attn-4 / quack) and the SageAttention wheel are sm_120 only; other GPUs are not supported. Whole-GPU usage measured on a 96GB card with nvidia-smi, other processes excluded: startup peak 22.1GiB, generation at the 768 class 28.0GiB (expected to fit the 31.8GiB of a 32GB card), generation at 1280×704 32.8GiB (does not fit). Not yet verified on a real 32GB card |
+| GPU | Blackwell (sm_120) with 32GB VRAM or more (RTX 5090 / RTX PRO). The Sol fast engine (flash-attn-4 / quack) and the SageAttention wheel are sm_120 only; other GPUs are not supported. Measured on a 96GB card: startup peak 21.2GiB, generation at the 768 class 20–25GiB, generation at 1280×704 26.8GiB (all PyTorch allocation; nvidia-smi shows 3–6GiB more of allocator cache plus about 1GiB outside the allocator, but the cache is released automatically at the limit). Startup, 768 and 1280 all pass with `H3FAST_VRAM_CAP_GIB=30` emulating a 32GB card. Not yet verified on a real 32GB card |
 | Driver / CUDA | A driver that runs torch 2.9.0+cu128 (verified on RTX PRO 6000, driver 580, CUDA 12.8 wheels) |
 | OS / Python | Linux, Python 3.12 (venv) |
 | Host RAM | 64GB or more (about 36GiB stays pinned: TE 13 + transformer_ref 13 + VAE 5 + the Sol reference model). Building the caches the first time needs 45GB free. 128GB recommended |
@@ -118,6 +118,7 @@ venv/bin/python scripts/prewarm_presets.py --only 16:9-768,9:16-768
 | `HOST` / `PORT` | `127.0.0.1` / `8795` | listen address |
 | `TTS_URL` / `TTS_SPEAKER_ID` | `http://127.0.0.1:10101` / `888753760` | AivisSpeech (text-to-speech for ref2va) |
 | `CUDA_VISIBLE_DEVICES` | — | pick one GPU on multi-GPU machines |
+| `H3FAST_VRAM_CAP_GIB` | — | cap on PyTorch's allocation (GiB), to emulate a smaller GPU on a larger one (e.g. 30 for a 32GB card) |
 
 ### 5. Check
 

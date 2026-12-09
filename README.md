@@ -3,7 +3,7 @@
 [English](README.en.md)
 
 MiniMax-H3 を「固定の形で全部常駐させ、1 本数秒で返す」ことだけに絞った動画生成エンジン(ワークフロー + API + MCP)。
-MiniMax-H3 を 32GB に常駐させ、文章から映像 + 音声(t2va)を 352×640・7.25 秒で約 8 秒、参照画像(1 枚か複数枚。音声は任意で、無ければ音も H3 が作る)から動画(ref2va、プロンプトは呼び出し側)を 7.29 秒クリップあたり約 4 秒で作る。最初・最後のコマ(どちらか一方でも可)から動画(fl2va)は 768×448・7.25 秒で約 13 秒。t2va / fl2va は 14.37 秒を超えると前の本の最後のコマで次を続ける数珠つなぎ(合計 120 秒まで。`prompts` で本ごとの文)。画質は `quality` = fast(既定)/ high(評価回数 2 倍前後と CRF 16。768×448・7.25 秒で ref2va 9→14 秒、fl2va 13→19 秒、VRAM は同じ)。1280×704 は 7.25 秒のみで、ref2va fast 22 秒 / high 41 秒、fl2va・t2va fast 45 秒前後、ピーク 28.8GB(PyTorch の確保量。GPU 全体の使用量は 32.8GiB の実測で、**32GB の GPU には収まらない**。1280 は 48GB 級以上)。
+MiniMax-H3 を 32GB に常駐させ、文章から映像 + 音声(t2va)を 352×640・7.25 秒で約 8 秒、参照画像(1 枚か複数枚。音声は任意で、無ければ音も H3 が作る)から動画(ref2va、プロンプトは呼び出し側)を 7.29 秒クリップあたり約 4 秒で作る。最初・最後のコマ(どちらか一方でも可)から動画(fl2va)は 768×448・7.25 秒で約 13 秒。t2va / fl2va は 14.37 秒を超えると前の本の最後のコマで次を続ける数珠つなぎ(合計 120 秒まで。`prompts` で本ごとの文)。画質は `quality` = fast(既定)/ high(評価回数 2 倍前後と CRF 16。768×448・7.25 秒で ref2va 9→14 秒、fl2va 13→19 秒、VRAM は同じ)。1280×704 は 7.25 秒のみで、ref2va fast 22 秒 / high 41 秒、fl2va・t2va fast 45 秒前後、ピーク 28.8GB(PyTorch の確保量 26.8GiB。確保量を 30GiB に制限した模擬で通るので 32GB 級にも入る見込み)。
 
 使い方の注意: **参照画像・最初のコマには背景のある画を使う**。白背景の画は H3 が「背景なし」と読んで場面を作るため、
 1 本(7.25 秒)を超えると 2 本目以降で構図が変わる(fl2va の最初のコマだけでも同じ)。白背景で長くするなら fl2va で最後のコマも与える。
@@ -25,7 +25,7 @@ MiniMax-H3 を 32GB に常駐させ、文章から映像 + 音声(t2va)を 352×
 
 | 項目 | 内容 |
 |---|---|
-| GPU | Blackwell(sm_120)で VRAM 32GB 以上(RTX 5090 / RTX PRO 系)。Sol の高速エンジン(flash-attn-4 / quack)と SageAttention の wheel が sm_120 専用で、他の GPU は未対応。GPU 全体の使用量の実測(96GB 機で nvidia-smi、他プロセス分を除く): 起動ピーク 22.1GiB、768 級の生成 28.0GiB(32GB 級の 31.8GiB に収まる見込み)、1280×704 の生成 32.8GiB(収まらない)。32GB の実機は未確認 |
+| GPU | Blackwell(sm_120)で VRAM 32GB 以上(RTX 5090 / RTX PRO 系)。Sol の高速エンジン(flash-attn-4 / quack)と SageAttention の wheel が sm_120 専用で、他の GPU は未対応。実測(96GB 機): 起動ピーク 21.2GiB、768 級の生成 20〜25GiB、1280×704 の生成 26.8GiB(いずれも PyTorch の確保量。nvidia-smi はこれに確保器のキャッシュ 3〜6GiB と確保器の外 1GiB が乗るが、キャッシュは上限で自動的に返る)。`H3FAST_VRAM_CAP_GIB=30` で 32GB 級を模擬して起動・768・1280 が通ることを確認。32GB の実機は未確認 |
 | ドライバ / CUDA | torch 2.9.0+cu128 が動くドライバ(確認環境: RTX PRO 6000、driver 580、CUDA 12.8 wheel) |
 | OS / Python | Linux、Python 3.12(venv) |
 | ホスト RAM | 64GB 以上(pinned で約 36GiB 常駐: TE 13 + transformer_ref 13 + VAE 5 + Sol の参照本体)。初回のキャッシュ作成は空き 45GB 以上。128GB 推奨 |
@@ -118,6 +118,7 @@ venv/bin/python scripts/prewarm_presets.py --only 16:9-768,9:16-768
 | `HOST` / `PORT` | `127.0.0.1` / `8795` | 待ち受け |
 | `TTS_URL` / `TTS_SPEAKER_ID` | `http://127.0.0.1:10101` / `888753760` | AivisSpeech(ref2va の文章読み上げ) |
 | `CUDA_VISIBLE_DEVICES` | — | 複数 GPU のときは 1 枚に絞る |
+| `H3FAST_VRAM_CAP_GIB` | — | PyTorch の確保量の上限(GiB)。大きい GPU で小さい GPU を模擬するとき(例 30 で 32GB 級) |
 
 ### 5. 動作確認
 

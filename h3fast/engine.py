@@ -59,6 +59,14 @@ class FastEngine:
         from h3fast import lora, pins, quant, sol, te_stream
 
         t0 = time.time(); p = self.p
+        cap = os.getenv("H3FAST_VRAM_CAP_GIB", "").strip()
+        if cap:
+            # 小さい GPU の模擬(例: 96GB 機で 32GB 級を試す)。PyTorch の確保量(reserved)をこの上限に制限する。上限に当たると
+            # 確保器はまず未使用のキャッシュを返してから再試行するので、「reserved の高水位」ではなく本当に必要な量で判定できる。
+            # CUDA コンテキストやカーネル(確保器の外、約 1GiB)は含まないので、実機の容量より 1〜2GiB 小さく指定する。
+            total = torch.cuda.get_device_properties(DEVICE).total_memory
+            torch.cuda.set_per_process_memory_fraction(min(1.0, float(cap) * 2**30 / total), 0)
+            logger.info("VRAM cap: PyTorch の確保量を %sGiB に制限(GPU 全体 %.1fGiB)", cap, total / 2**30)
         pipe = ModularPipeline.from_pretrained(C.MODEL_ID)
         pipe.register_to_config(reference_image_short_edge=p.ref_short_edge)
         pipe.load_components(names=["scheduler", "audio_scheduler"])  # 映像 shift 12 / 音声 3(768p の ref2v LoRA は shift 変更なし)
@@ -239,9 +247,11 @@ class FastEngine:
         pad_t = self._check_shape(width, height, seconds)
         t_start = time.time(); timings: dict = {}
         phase_peaks: dict[str, float] = {}
+        phase_reserved: dict[str, float] = {}
 
         def mark(name: str) -> None:
             phase_peaks[name] = round(torch.cuda.max_memory_allocated(DEVICE) / 1e9, 2)
+            phase_reserved[name] = round(torch.cuda.max_memory_reserved(DEVICE) / 1e9, 2)   # 確保済み(未使用を含む)。GPU 全体との差の内訳用
             torch.cuda.reset_peak_memory_stats(DEVICE)
 
         images = list(image) if isinstance(image, (list, tuple)) else [image]
@@ -372,7 +382,8 @@ class FastEngine:
         mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf, crf)
         timings["mux_s"] = round(time.time() - t4, 3)
         timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
-                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)
+                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks,
+                       peak_reserved_gb=max(phase_reserved.values()), phase_reserved_gb=phase_reserved)
         logger.info("ref2va done: %s", timings)
         return {"mp4_path": str(out), **timings}
 
@@ -412,9 +423,11 @@ class FastEngine:
         pad_t = self._check_shape(width, height, seconds)
         t_start = time.time(); timings: dict = {}
         phase_peaks: dict[str, float] = {}
+        phase_reserved: dict[str, float] = {}
 
         def mark(name: str) -> None:
             phase_peaks[name] = round(torch.cuda.max_memory_allocated(DEVICE) / 1e9, 2)
+            phase_reserved[name] = round(torch.cuda.max_memory_reserved(DEVICE) / 1e9, 2)   # 確保済み(未使用を含む)。GPU 全体との差の内訳用
             torch.cuda.reset_peak_memory_stats(DEVICE)
 
         num_frames = C.seconds_to_num_frames(seconds, p)
@@ -472,7 +485,8 @@ class FastEngine:
         mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf, crf)
         timings["mux_s"] = round(time.time() - t4, 3)
         timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
-                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)
+                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks,
+                       peak_reserved_gb=max(phase_reserved.values()), phase_reserved_gb=phase_reserved)
         logger.info("fl2va done: %s", timings)
         return {"mp4_path": str(out), **timings}
 
@@ -497,9 +511,11 @@ class FastEngine:
         pad_t = self._check_shape(width, height, seconds)
         t_start = time.time(); timings: dict = {}
         phase_peaks: dict[str, float] = {}
+        phase_reserved: dict[str, float] = {}
 
         def mark(name: str) -> None:
             phase_peaks[name] = round(torch.cuda.max_memory_allocated(DEVICE) / 1e9, 2)
+            phase_reserved[name] = round(torch.cuda.max_memory_reserved(DEVICE) / 1e9, 2)   # 確保済み(未使用を含む)。GPU 全体との差の内訳用
             torch.cuda.reset_peak_memory_stats(DEVICE)
 
         num_frames = C.seconds_to_num_frames(seconds, p)
@@ -546,7 +562,8 @@ class FastEngine:
         mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf, crf)
         timings["mux_s"] = round(time.time() - t4, 3)
         timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
-                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)
+                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks,
+                       peak_reserved_gb=max(phase_reserved.values()), phase_reserved_gb=phase_reserved)
         logger.info("t2va done: %s", timings)
         return {"mp4_path": str(out), **timings}
 
