@@ -154,6 +154,15 @@ def _presets() -> dict[str, Preset]:
 PRESETS: dict[str, Preset] = _presets()
 
 
+# 画質の段。step は評価回数 +1(ref2va は 8step v1.1 LoRA、t2va / fl2va は fl2v 4step LoRA)。CRF は x264。
+# fast = 既定(評価 2 / 4 回、CRF 23)。high = 評価 4 / 6 回、CRF 16(線が締まる。時間は denoise が評価回数に比例)。
+# 公式 VAE での復号は未実測(デコード窓のピークが増える)ので段に入れていない。
+QUALITY: dict[str, dict] = {
+    "fast": {"ref2va_steps": 3, "t2va_steps": 5, "crf": 23},
+    "high": {"ref2va_steps": 5, "t2va_steps": 7, "crf": 16},
+}
+
+
 def preset_max_seconds(preset: Preset, profile: Profile) -> float | None:
     """このプリセットで使える最長の級(秒)。予算に入る級が無ければ None(= このプロファイルでは使えない)。"""
     w, h = preset.gen

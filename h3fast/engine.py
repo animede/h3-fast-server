@@ -194,12 +194,12 @@ class FastEngine:
         self._variant = None
 
     # ------------------------------------------------------------------ 生成
-    def generate_ref2va(self, *, prompt: str, image: Path, audio: Path, seconds: float, seed: int, out: Path,
+    def generate_ref2va(self, *, prompt: str, image: Path | list[Path], audio: Path | None, seconds: float, seed: int, out: Path,
                         first_frame: Image.Image | None = None, last_frame: Image.Image | None = None,
-                        steps: int | None = None, video_vf: str | None = None, mute: bool = False,
+                        steps: int | None = None, video_vf: str | None = None, mute: bool = False, crf: int | None = None,
                         width: int | None = None, height: int | None = None,
                         vocal_lock: bool = False, ref_short_edge: int | None = None) -> dict:
-        """参照画像 1 枚 + 音声 → mp4。先頭・末尾は指定画像で固定できる(任意)。
+        """参照画像(1 枚か複数枚、順に <Picture N>)+ 音声(任意)→ mp4。audio=None なら音も H3 が作る。先頭・末尾は指定画像で固定できる(任意)。
         vocal_lock=True は音声潜在を参照の音声で固定する(発話の口の同期向け、r-n-v 由来。既定は公式の ref2va と同じく固定しない)。
         ref_short_edge は参照画像の短辺(既定 Profile.ref_short_edge)。"""
         from diffusers.modular_pipelines import PipelineState
@@ -226,7 +226,10 @@ class FastEngine:
             phase_peaks[name] = round(torch.cuda.max_memory_allocated(DEVICE) / 1e9, 2)
             torch.cuda.reset_peak_memory_stats(DEVICE)
 
-        references = [MiniMaxH3ImageReference.from_file(str(image)), MiniMaxH3AudioReference.from_file(str(audio))]
+        images = list(image) if isinstance(image, (list, tuple)) else [image]
+        references = [MiniMaxH3ImageReference.from_file(str(im)) for im in images]
+        if audio is not None:
+            references.append(MiniMaxH3AudioReference.from_file(str(audio)))
         pipe.register_to_config(reference_image_short_edge=int(ref_short_edge or p.ref_short_edge))
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock:
@@ -259,7 +262,7 @@ class FastEngine:
             # 参照の符号化(latent cache)、先頭・末尾固定の符号化、音声の固定
             t1 = time.time()
             state = self._encode_window(state, first_frame, last_frame); mark("encode_window")
-            vl = pins._build_vocal_lock_latents(pipe, references, actual_num_frames) if vocal_lock else None; mark("vocal_lock")
+            vl = pins._build_vocal_lock_latents(pipe, references, actual_num_frames) if (vocal_lock and audio is not None) else None; mark("vocal_lock")
             if vl is not None:
                 state.set("audio_latents", vl)
             _, state = MiniMaxH3Ref2VAPrepareLayoutStep()(pipe, state)
@@ -348,7 +351,7 @@ class FastEngine:
                 timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
                 del lat, alat
         t4 = time.time()
-        mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf)
+        mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf, crf)
         timings["mux_s"] = round(time.time() - t4, 3)
         timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
                        peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)
@@ -366,8 +369,97 @@ class FastEngine:
         audio = pipe.audio_vae.decode(alat * a_std + a_mean, return_dict=False)[0].float().permute(1, 0, 2)
         return frames_uint8, audio[0].cpu().numpy()
 
+    def generate_fl2va(self, *, prompt: str, first: Image.Image | None, last: Image.Image | None, seconds: float, seed: int, out: Path,
+                       width: int | None = None, height: int | None = None, steps: int | None = None, video_vf: str | None = None,
+                       mute: bool = False, crf: int | None = None) -> dict:
+        """最初・最後のコマ(どちらか一方でも可)+ 文章 → 映像 + 音声。公式の fl2va ブロック列(Resize → FL2VA 文章符号化 → 端点の VAE 符号化 →
+        layout → condition → latents → fl2va latents → timesteps → denoise → after_denoise)を t2va と同じ base + fl2v LoRA の常駐で回す。
+        端点画像は呼び出し側でキャンバスの形に合わせておく(ResizeStep は最初のコマを引き伸ばし、最後のコマを cover で切る)。"""
+        from diffusers.modular_pipelines import PipelineState
+        from diffusers.modular_pipelines.minimax_h3.before_denoise import (
+            MiniMaxH3FL2VAPrepareLatentsStep, MiniMaxH3PrepareConditionLatentsStep, MiniMaxH3PrepareLatentsStep, MiniMaxH3PrepareLayoutStep,
+        )
+        from diffusers.modular_pipelines.minimax_h3.before_encoder import MiniMaxH3ResizeStep
+        from diffusers.modular_pipelines.minimax_h3.decoders import MiniMaxH3AfterDenoiseStep
+        from diffusers.modular_pipelines.minimax_h3.denoise import MiniMaxH3DenoiseStep
+        from diffusers.modular_pipelines.minimax_h3.encoders import MiniMaxH3FL2VATextEncoderStep, MiniMaxH3KeyframeVaeEncoderStep
+
+        from h3fast import mux, prompt as P
+
+        assert self.loaded, "load() が先"
+        assert first is not None or last is not None, "fl2va には最初か最後のコマが要る"
+        p, pipe = self.p, self.pipe
+        steps = steps or p.t2va_steps
+        width, height = width or p.width, height or p.height
+        pad_t = self._check_shape(width, height, seconds)
+        t_start = time.time(); timings: dict = {}
+        phase_peaks: dict[str, float] = {}
+
+        def mark(name: str) -> None:
+            phase_peaks[name] = round(torch.cuda.max_memory_allocated(DEVICE) / 1e9, 2)
+            torch.cuda.reset_peak_memory_stats(DEVICE)
+
+        num_frames = C.seconds_to_num_frames(seconds, p)
+        with self.gen_lock, torch.no_grad():
+            timings["queue_wait_s"] = round(time.time() - t_start, 3)
+            self._before_denoise()
+            timings["switch_s"] = round(self._use_variant("base"), 3)
+            state = PipelineState()
+            for k, v in (("prompt", prompt), ("image", first.convert("RGB") if first is not None else None),
+                         ("last_image", last.convert("RGB") if last is not None else None),
+                         ("height", height), ("width", width), ("num_frames", num_frames),
+                         ("generator", torch.Generator(device="cpu").manual_seed(seed)), ("num_inference_steps", steps),
+                         ("output_type", "pt"), ("attention_kwargs", None), ("latents", None), ("audio_latents", None),
+                         ("condition_latents", None), ("audio_condition_latents", None)):
+                state.set(k, v)
+            _, state = MiniMaxH3ResizeStep()(pipe, state)
+            t0 = time.time()
+            _, state = MiniMaxH3FL2VATextEncoderStep()(pipe, state)   # 文章 + 端点のラベル(端点は視覚塔を通る)
+            timings["text_encode_s"] = round(time.time() - t0, 3); mark("text_encode")
+            t1 = time.time()
+            self._vae_park.restore()
+            try:
+                _, state = MiniMaxH3KeyframeVaeEncoderStep()(pipe, state)
+            finally:
+                self._vae_park.park()
+            timings["keyframe_encode_s"] = round(time.time() - t1, 3); mark("keyframe_encode")
+            t1 = time.time()
+            for step in (MiniMaxH3PrepareLayoutStep(), MiniMaxH3PrepareConditionLatentsStep(), MiniMaxH3PrepareLatentsStep(),
+                         MiniMaxH3FL2VAPrepareLatentsStep(), P._make_set_timesteps_step()):
+                _, state = step(pipe, state)
+            timings["prepare_s"] = round(time.time() - t1, 3)
+            t2 = time.time(); step_times: list[float] = []
+            denoise = MiniMaxH3DenoiseStep(); orig_loop = denoise.loop_step
+
+            def timed(components, bstate, i, t):
+                ts = time.time(); r = orig_loop(components, bstate, i=i, t=t); step_times.append(time.time() - ts); return r
+
+            denoise.loop_step = timed
+            _, state = denoise(pipe, state)
+            _, state = MiniMaxH3AfterDenoiseStep()(pipe, state)
+            torch.cuda.synchronize(DEVICE)
+            timings["denoise_s"] = round(time.time() - t2, 3); timings["step_times_s"] = [round(x, 3) for x in step_times]
+            lat, alat = state.get("latents"), state.get("audio_latents")
+            mark("denoise")
+            state = None
+            with self.decode_lock, torch.no_grad():
+                t3 = time.time()
+                self._park_transformer_for_decode()
+                timings["sol_rebuild_s"] = round(self._ensure_sol_shape(width, height, pad_t), 3)
+                self.sol.acquire_workspace()
+                frames_uint8, audio_np = self._decode(lat, alat)
+                timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
+                del lat, alat
+        t4 = time.time()
+        mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf, crf)
+        timings["mux_s"] = round(time.time() - t4, 3)
+        timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
+                       peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)
+        logger.info("fl2va done: %s", timings)
+        return {"mp4_path": str(out), **timings}
+
     def generate_t2va(self, *, prompt: str, seconds: float, seed: int, out: Path, width: int | None = None, height: int | None = None,
-                      steps: int | None = None, video_vf: str | None = None, mute: bool = False) -> dict:
+                      steps: int | None = None, video_vf: str | None = None, mute: bool = False, crf: int | None = None) -> dict:
         """文章 → 映像 + 音声(H3 自身が音声も作る)。参照画像なし。公式の t2va ブロック列をそのまま使う(段階 A の計測: 352×640・7.29s・
         評価 4 回で 7.4s = 文章の符号化 0.36 + denoise 6.0 + Sol 0.6 + 書き出し 0.4)。"""
         from diffusers.modular_pipelines import PipelineState
@@ -433,7 +525,7 @@ class FastEngine:
                 timings["decode_s"] = round(time.time() - t3, 3); mark("decode")
                 del lat, alat
         t4 = time.time()
-        mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf)
+        mux._mux_mp4_ffmpeg(frames_uint8, audio_np, pipe.audio_sampling_rate, C.FPS, out, mute, video_vf or p.video_vf, crf)
         timings["mux_s"] = round(time.time() - t4, 3)
         timings.update(total_s=round(time.time() - t_start, 3), num_frames=int(frames_uint8.shape[0]),
                        peak_vram_gb=max(phase_peaks.values()), phase_peaks_gb=phase_peaks)

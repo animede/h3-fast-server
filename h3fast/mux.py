@@ -58,13 +58,13 @@ def frames_to_uint8(video_tensor: torch.Tensor, chunk: int = _FRAMES_TO_UINT8_CH
 
 
 def _mux_mp4_ffmpeg(frames_uint8: np.ndarray, audio_np: np.ndarray, sampling_rate: int, fps: int, mp4_path: Path,
-                    mute: bool, vf: str | None) -> None:
+                    mute: bool, vf: str | None, crf: int | None = None) -> None:
     import subprocess
     import tempfile
     import wave
 
     height, width = frames_uint8.shape[1], frames_uint8.shape[2]
-    crf = os.environ.get("H3_VIDEO_CRF", "").strip() or "23"
+    crf = str(crf) if crf is not None else (os.environ.get("H3_VIDEO_CRF", "").strip() or "23")
     preset = os.environ.get("H3_VIDEO_X264_PRESET", "medium").strip() or "medium"
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
            "-r", str(fps), "-i", "-"]

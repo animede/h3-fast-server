@@ -23,20 +23,23 @@ class GatewayBackend:
         return str(r.json()["id"])
 
     async def generate_ref2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int, seed: int,
-                              ref_id: str, audio_id: str, first_frame_id: str | None, last_frame_id: str | None,
-                              video_vf: str | None, vocal_lock: bool = False) -> dict:
+                              ref_ids: list[str], audio_id: str | None, first_frame_id: str | None, last_frame_id: str | None,
+                              video_vf: str | None, vocal_lock: bool = False, crf: int | None = None) -> dict:  # crf は gateway では未対応
         body = {"backend": "h3", "mode": "ref2v",
                 "params": {"prompt": prompt, "width": width, "height": height, "seconds": seconds, "steps": steps, "seed": seed},
                 "extra": {"reference_image_short_edge": 768, "vocal_lock": vocal_lock},
-                "asset_ids": [ref_id, audio_id], "auto_load": True, "preset": self.preset}
+                "asset_ids": [*ref_ids, *([audio_id] if audio_id else [])], "auto_load": True, "preset": self.preset}
         for key, aid in (("first_frame_index", first_frame_id), ("last_frame_index", last_frame_id)):
             if aid is None:
                 continue
-            if aid not in body["asset_ids"][2:]:
+            if aid not in body["asset_ids"][len(ref_ids) + (1 if audio_id else 0):]:
                 body["asset_ids"].append(aid)
             body["extra"][key] = body["asset_ids"].index(aid, 2)
         if video_vf:
             body["extra"]["video_vf"] = video_vf
+        return await self._submit(body)
+
+    async def _submit(self, body: dict) -> dict:
         async with httpx.AsyncClient(timeout=180) as c:
             deadline = asyncio.get_event_loop().time() + 120
             while True:
@@ -56,6 +59,18 @@ class GatewayBackend:
                     return {"video_url": res["video_url"], "timings": {k: res.get(k) for k in keys if k in res}}
                 if st.get("status") in ("failed", "cancelled", "interrupted"):
                     raise RuntimeError(st.get("error") or st.get("status"))
+
+    async def generate_fl2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int | None, seed: int,
+                             first_id: str | None, last_id: str | None, video_vf: str | None, crf: int | None = None) -> dict:
+        if first_id is None:
+            raise RuntimeError("gateway backend の fl2va は最初のコマが必要です(最後のコマだけは native backend のみ)")
+        body = {"backend": "h3", "mode": "flf2v" if last_id else "i2v",
+                "params": {"prompt": prompt, "width": width, "height": height, "seconds": seconds, "seed": seed,
+                           **({"steps": steps} if steps else {})},
+                "extra": {}, "asset_ids": [first_id, *([last_id] if last_id else [])], "auto_load": True, "preset": self.preset}
+        if video_vf:
+            body["extra"]["video_vf"] = video_vf
+        return await self._submit(body)
 
     async def download(self, relative_url: str, target: Path) -> None:
         async with httpx.AsyncClient(timeout=300) as c:

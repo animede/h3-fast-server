@@ -6,6 +6,7 @@ realtime-narration-video の orchestrator(development-notes 15.26 / 15.30 / 15.3
 from __future__ import annotations
 
 import json
+import math
 import logging
 import subprocess
 import time
@@ -55,26 +56,59 @@ def build_t2va_prompt(prompt: str) -> str:
             "non_diegetic_music: N/A")
 
 
-def build_prompt(prompt: str = "", shot: str = "") -> str:
+def _join(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def default_ref_shot(n_refs: int = 1) -> str:
+    """[Shot 1] の既定文。参照が複数なら全員を列挙する(<Subject N> と <Picture N> は同じ番号で対応)。"""
+    if n_refs <= 1:
+        return DEFAULT_REF_SHOT
+    subs = _join([f"<Subject {i}>" for i in range(1, n_refs + 1)])
+    pics = _join([f"<Picture {i}>" for i in range(1, n_refs + 1)])
+    return f"{subs} appear together exactly as shown in {pics}, each keeping the same appearance and visual style."
+
+
+def build_prompt(prompt: str = "", shot: str = "", with_audio: bool = True, n_refs: int = 1) -> str:
     """呼び出し側のプロンプトを ref2va 用に整える。公式形式ならそのまま。平文なら公式の 6 セクションに包み、
-    shot(空なら無し)の一文と平文を [Shot 1] に入れる。空なら DEFAULT_REF_SHOT だけ。"""
+    shot(空なら無し)の一文と平文を [Shot 1] に入れる。空なら既定文(default_ref_shot)だけ。
+    with_audio=False は参照が画像だけのとき(<Audio 1> の節を置かず、音は H3 が場面に合わせて作る)。
+    n_refs は参照画像の枚数(<Subject N> / <Picture N> を枚数分並べる。呼び出し側の文は番号で言及する)。"""
     body = (prompt or "").strip()
     if is_official_prompt(body):
         return body
-    extra = SHOT[shot]
-    shot_text = " ".join(t for t in (extra, body or DEFAULT_REF_SHOT) if t)
+    n = max(1, int(n_refs))
+    extra = SHOT[shot] if n == 1 else ""      # ショットサイズの補助は <Subject 1> 向けの文なので 1 枚のときだけ
+    shot_text = " ".join(t for t in (extra, body or default_ref_shot(n)) if t)
+    subs = _join([f"<Subject {i}>" for i in range(1, n + 1)])
+    pics = _join([f"<Picture {i}>" for i in range(1, n + 1)])
+    defs = "".join(f"<Subject {i}> is the subject shown in <Picture {i}>, with the same identity, appearance, and visual style.\n" for i in range(1, n + 1))
+    keep = "".join(f"<Subject {i}> (appears in [Shot 1]): fully_preserved - the appearance and visual style of <Picture {i}> are retained exactly.\n"
+                   for i in range(1, n + 1))
+    if not with_audio:
+        return (
+            "subject_definitions:\n" + defs + "\n"
+            "summary:\n"
+            f"[reference generation] The target video is a single continuous shot of {subs}, with natural synchronized sound.\n\n"
+            "retention_analysis:\n" + keep + "\n"
+            "detailed_description:\n"
+            f"The target video keeps the visual style of {pics}, in one continuous shot with no internal cut.\n"
+            f"[Shot 1] {shot_text} The camera stays fixed at the same distance, keeping the same framing from the first frame to the last.\n\n"
+            "overall_soundscape:\n"
+            "Natural ambient sound that matches the scene.\n\n"
+            "non_diegetic_music:\n"
+            "N/A"
+        )
     return (
-        "subject_definitions:\n"
-        "<Subject 1> is the subject shown in <Picture 1>, with the same identity, appearance, and visual style.\n"
+        "subject_definitions:\n" + defs +
         "<Audio 1> is the supplied audio for this entire target clip and is reused as the clip's complete synchronized audio track.\n\n"
         "summary:\n"
-        "[reference generation + audio reuse] The target video is a single continuous shot of <Subject 1>, while <Audio 1> is reused 1:1 "
+        f"[reference generation + audio reuse] The target video is a single continuous shot of {subs}, while <Audio 1> is reused 1:1 "
         "as the synchronized audio track.\n\n"
-        "retention_analysis:\n"
-        "<Subject 1> (appears in [Shot 1]): fully_preserved - the appearance and visual style of <Picture 1> are retained exactly.\n"
+        "retention_analysis:\n" + keep +
         "<Audio 1>: fully_copy - <Audio 1> is reused 1:1 as the target clip's complete synchronized audio track.\n\n"
         "detailed_description:\n"
-        "The target video keeps the visual style of <Picture 1>, in one continuous shot with no internal cut.\n"
+        f"The target video keeps the visual style of {pics}, in one continuous shot with no internal cut.\n"
         f"[Shot 1] {shot_text} The camera stays fixed at the same distance, keeping the same framing from the first frame to the last.\n\n"
         "overall_soundscape:\n"
         "The audio of <Audio 1> continues throughout the clip.\n\n"
@@ -111,6 +145,27 @@ def cover_crop(src: Path, dst: Path, width: int, height: int) -> Path:
     return dst
 
 
+KEYFRAME_FIT = ("pad", "cover", "stretch")
+
+
+def fit_keyframe(src: Path, dst: Path, width: int, height: int, mode: str = "pad") -> Path:
+    """fl2va の端点画像をキャンバスの形に合わせる。pad(既定)= 全体を収めて余白は画像を引き伸ばしてぼかした色で埋める(頭も足も落ちず形も歪まない。
+    r-n-v 15.20 の「余白」と同じ考え)/ cover = 中央で切る(ResizeStep が最後のコマに行う処理と同じ)/ stretch = 引き伸ばす(ResizeStep が最初の
+    コマに行う公式の処理。縦横比が違うと歪む)。"""
+    from PIL import ImageFilter
+    img = Image.open(src).convert("RGB")
+    if mode == "stretch":
+        img.resize((width, height), Image.LANCZOS).save(dst); return dst
+    if mode == "cover":
+        return cover_crop(src, dst, width, height)
+    scale = min(width / img.width, height / img.height)
+    fg = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.LANCZOS)
+    bg = img.resize((width, height), Image.BILINEAR).filter(ImageFilter.GaussianBlur(radius=max(8, min(width, height) // 24)))
+    bg.paste(fg, ((width - fg.width) // 2, (height - fg.height) // 2))
+    bg.save(dst)
+    return dst
+
+
 def to_wav(src: Path, dst: Path, rate: int = 24000) -> Path:
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-ac", "1", "-ar", str(rate), "-c:a", "pcm_s16le", str(dst)], check=True)
     return dst
@@ -143,6 +198,26 @@ def split_audio(src: Path, out_dir: Path, max_clip: float = MAX_CLIP_SECONDS) ->
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(seg.tobytes())
         out.append((path, max(MIN_CLIP_SECONDS, len(seg) / rate)))
     return out
+
+
+def split_seconds(total: float, max_clip: float = MAX_CLIP_SECONDS) -> list[float]:
+    """音声が無いときの分割: 合計 total 秒を max_clip 以内の等しい長さに分ける(各本は独立に作る。音も H3 が本ごとに作る)。"""
+    max_clip = max(MIN_CLIP_SECONDS + 0.5, min(MAX_CLIP_SECONDS, max_clip))
+    total = max(MIN_CLIP_SECONDS, total)
+    n = max(1, math.ceil(total / max_clip))
+    return [total / n] * n
+
+
+MAX_TOTAL_SECONDS = 120.0    # 数珠つなぎの合計の上限(本数 = 合計 / clip_seconds)
+
+
+def last_frame(video: Path, dst: Path) -> Path:
+    """動画の最後のコマを PNG に出す(数珠つなぎで次の本の最初のコマにする)。"""
+    n = int(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-count_frames", "-show_entries", "stream=nb_read_frames",
+                            "-of", "csv=p=0", str(video)], capture_output=True, text=True, check=True).stdout.strip() or "1")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vf", f"select='eq(n\\,{n - 1})'", "-frames:v", "1", "-update", "1", str(dst)],
+                   check=True)
+    return dst
 
 
 def concat(parts: list[Path], dst: Path) -> Path:
@@ -181,19 +256,57 @@ class JobState:
                 "chunks": [c.__dict__ for c in self.chunks]}
 
 
-async def run_t2va_job(job: JobState, backend, work: Path, *, prompt: str, seconds: float, width: int, height: int,
-                       steps: int | None, seed: int, vf: str | None) -> None:
-    """t2va の 1 本(参照なし、音声も H3 が作る)。長さは 1 本の上限(MAX_T2VA_SECONDS)に丸める。vf は mux の -vf(hqdn3d や配信サイズへの拡縮)。"""
+async def run_chain_job(job: JobState, backend, work: Path, *, prompt: str | list[str], first: Path | None, last: Path | None,
+                        seconds: float, width: int, height: int, steps: int | None, seed: int, vf: str | None, fit: str = "pad",
+                        clip_seconds: float = DEFAULT_CLIP_SECONDS, crf: int | None = None) -> None:
+    """t2va / fl2va(最初・最後のコマは任意)を、必要なら数珠つなぎで作る。
+    prompt が文字列なら: 合計が 1 本の上限(MAX_T2VA_SECONDS)以内で 1 本、超えれば clip_seconds 以内の本に等分(各本に同じ文)。
+    prompt が文の列なら: 本数 = 文の数で合計を等分し、本ごとにその文を使う(各本は MAX_T2VA_SECONDS 以内であること)。
+    2 本目以降は前の本の最後のコマを最初のコマにして fl2va で続ける(最後の本は last があればそれで終える)。
+    音は本ごとに H3 が作る(継ぎ目で切り替わる)。1 本目: first があれば fl2va、無ければ t2va。seed は本ごとに +1。"""
     try:
-        sec = max(MIN_CLIP_SECONDS, min(MAX_T2VA_SECONDS, seconds))
-        job.chunks = [ChunkState(0, sec)]
-        job.status = "generating"; c = job.chunks[0]; c.status = "generating"
-        res = await backend.generate_t2va(prompt=build_t2va_prompt(prompt), width=width, height=height, seconds=sec, steps=steps, seed=seed,
-                                          video_vf=vf)
-        out = work / "chunk-000.mp4"
-        await backend.download(res["video_url"], out)
-        (work / "result.mp4").write_bytes(out.read_bytes())
-        c.video, c.timings, c.status = out.name, res.get("timings", {}), "done"
+        if fit not in KEYFRAME_FIT:
+            raise ValueError(f"fit は {KEYFRAME_FIT} から: {fit}")
+        total = max(MIN_CLIP_SECONDS, min(MAX_TOTAL_SECONDS, seconds))
+        if isinstance(prompt, (list, tuple)):
+            texts = [t for t in prompt if t.strip()] or [""]
+            pieces = [total / len(texts)] * len(texts)
+            if pieces[0] > MAX_T2VA_SECONDS:
+                raise ValueError(f"本ごとの長さ {pieces[0]:.2f}s が上限 {MAX_T2VA_SECONDS}s を超える(文を増やすか seconds を減らす)")
+            if pieces[0] < MIN_CLIP_SECONDS:
+                raise ValueError(f"本ごとの長さ {pieces[0]:.2f}s が下限 {MIN_CLIP_SECONDS}s を下回る(文を減らすか seconds を増やす)")
+        else:
+            pieces = [total] if total <= MAX_T2VA_SECONDS else split_seconds(total, min(clip_seconds, MAX_T2VA_SECONDS))
+            texts = [prompt] * len(pieces)
+        job.chunks = [ChunkState(i, sec) for i, sec in enumerate(pieces)]
+        job.status = "generating"
+        prompts = [build_t2va_prompt(t) for t in texts]
+        first_id = await backend.upload(fit_keyframe(first, work / "first.png", width, height, fit)) if first else None
+        last_id = await backend.upload(fit_keyframe(last, work / "last.png", width, height, fit)) if last else None
+        prev: Path | None = None
+        n = len(pieces)
+        for i, sec in enumerate(pieces):
+            c = job.chunks[i]; c.status = "generating"
+            out = work / f"chunk-{i:03}.mp4"
+            if i == 0:
+                f_id = first_id
+            else:
+                f_id = await backend.upload(last_frame(prev, work / f"join-{i:03}.png"))
+            l_id = last_id if i == n - 1 else None
+            if f_id is None and l_id is None:
+                res = await backend.generate_t2va(prompt=prompts[i], width=width, height=height, seconds=sec, steps=steps, seed=seed + i,
+                                                  video_vf=vf, crf=crf)
+            else:
+                res = await backend.generate_fl2va(prompt=prompts[i], width=width, height=height, seconds=sec, steps=steps, seed=seed + i,
+                                                   first_id=f_id, last_id=l_id, video_vf=vf, crf=crf)
+            await backend.download(res["video_url"], out)
+            c.video, c.timings, c.status = out.name, res.get("timings", {}), "done"
+            prev = out
+        done = [work / c.video for c in job.chunks]
+        if len(done) == 1:
+            (work / "result.mp4").write_bytes(done[0].read_bytes())
+        else:
+            concat(done, work / "result.mp4")
         job.video, job.status = "result.mp4", "done"
     except Exception as exc:  # noqa: BLE001
         job.status, job.error = "failed", str(exc)[:500]
@@ -203,38 +316,66 @@ async def run_t2va_job(job: JobState, backend, work: Path, *, prompt: str, secon
         (work / "job.json").write_text(json.dumps(job.to_dict(), ensure_ascii=False, indent=1))
 
 
-async def run_job(job: JobState, backend, work: Path, *, image: Path, audio: Path, width: int, height: int,
+async def run_t2va_job(job: JobState, backend, work: Path, *, prompt: str | list[str], seconds: float, width: int, height: int,
+                       steps: int | None, seed: int, vf: str | None, clip_seconds: float = DEFAULT_CLIP_SECONDS,
+                       crf: int | None = None) -> None:
+    """t2va(参照なし)。14.37 秒を超えれば数珠つなぎ(run_chain_job)。"""
+    await run_chain_job(job, backend, work, prompt=prompt, first=None, last=None, seconds=seconds, width=width, height=height,
+                        steps=steps, seed=seed, vf=vf, clip_seconds=clip_seconds, crf=crf)
+
+
+async def run_fl2va_job(job: JobState, backend, work: Path, *, prompt: str | list[str], first: Path | None, last: Path | None, seconds: float,
+                        width: int, height: int, steps: int | None, seed: int, vf: str | None, fit: str = "pad",
+                        clip_seconds: float = DEFAULT_CLIP_SECONDS, crf: int | None = None) -> None:
+    """fl2va(最初・最後のコマのどちらか一方でも可)。14.37 秒を超えれば数珠つなぎ(run_chain_job)。"""
+    await run_chain_job(job, backend, work, prompt=prompt, first=first, last=last, seconds=seconds, width=width, height=height,
+                        steps=steps, seed=seed, vf=vf, fit=fit, clip_seconds=clip_seconds, crf=crf)
+
+
+async def run_job(job: JobState, backend, work: Path, *, image: Path | list[Path], audio: Path | None, width: int, height: int,
                   steps: int, seed: int, pins: str = "", vf: str | None = None, prompt: str = "", shot: str = "",
-                  vocal_lock: bool = False, clip_seconds: float = DEFAULT_CLIP_SECONDS, ref_crop: bool = False) -> None:
+                  vocal_lock: bool = False, clip_seconds: float = DEFAULT_CLIP_SECONDS, ref_crop: bool = False,
+                  seconds: float | None = None, crf: int | None = None) -> None:
     """1 本の仕事: 参照(と端点)を用意 → 音声を分割 → チャンクを順に生成(前の本のデコードと重なるのはバックエンド任せ)→ 結合。
+    audio=None は参照が画像だけ(公式の ref2va と同じく音も H3 が作る)。長さは seconds を clip_seconds 以内の本に等分する。
+    image は 1 枚か複数枚(順に <Picture 1>, <Picture 2>, …。端点固定 pins の画像は 1 枚目)。
     pins: "" = 固定なし(既定、公式の ref2va と同じ)/ "ends" = 最初の本の先頭と最後の本の末尾を参照画像で固定 /
     "all" = 全チャンクの先頭・末尾を固定(r-n-v 由来。被写体を参照の姿勢へ戻すので、動きのある内容には向かない)。
     ref_crop: 参照をキャンバスの縦横比に中央で切ってから渡す(r-n-v 由来。既定 off = 公式・movie-server と同じく切らずに渡す)。"""
     try:
-        if ref_crop:
-            ref = crop_to_aspect(image, work / "reference.png", width, height)
-        else:
-            ref = work / "reference.png"
-            Image.open(image).convert("RGB").save(ref)
+        images = list(image) if isinstance(image, (list, tuple)) else [image]
+        refs = []
+        for k, src in enumerate(images):
+            dst = work / ("reference.png" if k == 0 else f"reference-{k}.png")
+            if ref_crop:
+                refs.append(crop_to_aspect(src, dst, width, height))
+            else:
+                Image.open(src).convert("RGB").save(dst); refs.append(dst)
+        image = images[0]
         if pins not in PINS:
             raise ValueError(f"pins は {PINS} から: {pins}")
-        wav = to_wav(audio, work / "audio.wav")
-        pieces = split_audio(wav, work, clip_seconds)
+        if audio is not None:
+            wav = to_wav(audio, work / "audio.wav")
+            pieces = split_audio(wav, work, clip_seconds)
+        else:
+            pieces = [(None, sec) for sec in split_seconds(seconds or DEFAULT_CLIP_SECONDS, clip_seconds)]
+            vocal_lock = False
+        full_prompt = build_prompt(prompt, shot, with_audio=audio is not None, n_refs=len(refs))
         job.chunks = [ChunkState(i, sec) for i, (_, sec) in enumerate(pieces)]
         job.status = "generating"
-        ref_id = await backend.upload(ref)
-        end_id = await backend.upload(cover_crop(image, work / "endpoint.png", width, height)) if pins else None
+        ref_ids = [await backend.upload(r) for r in refs]
+        end_id = await backend.upload(fit_keyframe(image, work / "endpoint.png", width, height, "pad")) if pins else None
         last = len(pieces) - 1
         for i, (cwav, sec) in enumerate(pieces):
             c = job.chunks[i]
             c.status = "generating"
             try:
-                aud_id = await backend.upload(cwav)
+                aud_id = await backend.upload(cwav) if cwav is not None else None
                 first = end_id if (pins == "all" or (pins == "ends" and i == 0)) else None
                 tail = end_id if (pins == "all" or (pins == "ends" and i == last)) else None
-                res = await backend.generate_ref2va(prompt=build_prompt(prompt, shot), width=width, height=height, seconds=sec, steps=steps,
-                                                    seed=seed + i, ref_id=ref_id, audio_id=aud_id,
-                                                    first_frame_id=first, last_frame_id=tail, video_vf=vf, vocal_lock=vocal_lock)
+                res = await backend.generate_ref2va(prompt=full_prompt, width=width, height=height, seconds=sec, steps=steps,
+                                                    seed=seed + i, ref_ids=ref_ids, audio_id=aud_id,
+                                                    first_frame_id=first, last_frame_id=tail, video_vf=vf, vocal_lock=vocal_lock, crf=crf)
                 out = work / f"chunk-{i:03}.mp4"
                 await backend.download(res["video_url"], out)
                 c.video, c.timings, c.status = out.name, res.get("timings", {}), "done"

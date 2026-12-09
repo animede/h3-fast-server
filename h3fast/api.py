@@ -89,55 +89,108 @@ async def index():
 
 @app.post("/api/jobs")
 async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: float = Form(5.0),
-                     image: UploadFile | None = File(None), audio: UploadFile | None = File(None), text: str = Form(""),
+                     image: list[UploadFile] = File([]), audio: UploadFile | None = File(None), text: str = Form(""),
                      canvas: str = Form("352x640"), preset: str = Form(""), steps: int | None = Form(None), seed: int = Form(1004),
                      pins: str = Form(""), nr: bool = Form(False), shot: str = Form(""), vocal_lock: bool = Form(False),
-                     clip_seconds: float = Form(workflow.DEFAULT_CLIP_SECONDS), ref_crop: bool = Form(False)):
-    """mode=t2va: prompt + seconds → 映像 + 音声(H3 が音声も作る)。mode=ref2va: 参照画像 + 音声(または文章 → TTS)+ prompt → 動画。
+                     clip_seconds: float = Form(workflow.DEFAULT_CLIP_SECONDS), ref_crop: bool = Form(False),
+                     last_image: UploadFile | None = File(None), keyframe_fit: str = Form("pad"), prompts: list[str] = Form([]),
+                     quality: str = Form("fast")):
+    """mode=t2va: prompt + seconds → 映像 + 音声(H3 が音声も作る)。mode=fl2va: 最初のコマ(image)と最後のコマ(last_image、どちらか一方でも可)
+    + prompt + seconds → 映像 + 音声(端点は keyframe_fit = pad / cover / stretch でキャンバスの形に合わせる。既定 pad = 収めて余白をぼかし)。mode=ref2va: 参照画像(1 枚か複数枚、順に <Picture N>)+ 音声(または文章 → TTS、どちらも無ければ画像だけ。長さは seconds)+ prompt → 動画。
     prompt は H3 公式の形式(t2va は 3 項目、ref2va は 6 セクション)ならそのまま、平文なら公式の形に包む([Shot 1] の本文になる。
     ref2va で空なら参照の被写体を保つ一文だけ。エンジンは発話・顔の文を足さない)。
     shot は肯定形のショットサイズの補助(""=足さない / full / waist / chest)。vocal_lock は音声潜在の固定(発話の口の同期向け、既定 off)。
     pins は参照画像による先頭・末尾の固定(""=なし / ends / all、workflow.run_job 参照)、ref_crop は参照をキャンバスの縦横比に切る、nr は hqdn3d。いずれも既定 off。
     形は preset(16:9-768 など。配信サイズへ mux で拡縮)か canvas(幅x高さ、32 の倍数)で指定する。preset があれば canvas は無視。
-    ref2va の音声は clip_seconds(既定 7.25、上限 14.37。長い 1 本は中ほどで構図が崩れやすい)ごとに分けて作る。形との予算は engine が検査する(1280 は 7.25 まで等)。"""
+    ref2va の音声は clip_seconds(既定 7.25、上限 14.37。長い 1 本は中ほどで構図が崩れやすい)ごとに分けて作る。
+    t2va / fl2va は 14.37 秒を超えると clip_seconds 以内の本に等分し、前の本の最後のコマを次の最初のコマにして fl2va で続ける(数珠つなぎ、合計 120 秒まで)。
+    quality = fast(既定: ref2va 評価 2 回 / t2va・fl2va 4 回、CRF 23)/ high(評価 4 / 6 回、CRF 16。steps を渡せばそちらが優先)。
+    prompts(複数回指定)を渡すと本ごとの文になる: 本数 = 文の数、seconds を等分(各本 2.3〜14.37 秒)。prompt は無視。形との予算は engine が検査する(1280 は 7.25 まで等)。"""
     w, h, scale_vf = resolve_canvas(preset, canvas)
     vf = compose_vf("hqdn3d=0:0:4:4" if nr else None, scale_vf)
     job_id = uuid.uuid4().hex[:12]
     work = DATA / job_id
+    # 形 × 長さの予算は投入前に検査して 400 にする(ジョブの中で落ちると "failed" を待たせるだけ)
+    profile = backend.profile if BACKEND_KIND == "native" else C.PROFILES["32gb-blackwell"]
+    n_texts = len([t for t in prompts if t.strip()])
+    if mode == "ref2va":
+        clip = min(seconds, clip_seconds)
+    elif n_texts:
+        clip = seconds / n_texts
+    else:
+        clip = seconds if seconds <= workflow.MAX_T2VA_SECONDS else min(clip_seconds, workflow.MAX_T2VA_SECONDS)
+    try:
+        C.check_shape(w, h, max(clip, workflow.MIN_CLIP_SECONDS), profile)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if quality not in C.QUALITY:
+        raise HTTPException(400, f"quality は {list(C.QUALITY)} から")
+    q = C.QUALITY[quality]
+    crf = q["crf"]
+    if steps is None:
+        steps = q["ref2va_steps"] if mode == "ref2va" else q["t2va_steps"]
+    chain_texts = [t.strip() for t in prompts if t.strip()]
+    chain_prompt: str | list[str] = chain_texts if chain_texts else prompt.strip()
+    if chain_texts and mode in ("t2va", "fl2va") and not (workflow.MIN_CLIP_SECONDS <= seconds / len(chain_texts) <= workflow.MAX_T2VA_SECONDS):
+        raise HTTPException(400, f"本ごとの長さ {seconds / len(chain_texts):.2f}s は {workflow.MIN_CLIP_SECONDS}〜{workflow.MAX_T2VA_SECONDS}s に")
     if mode == "t2va":
-        if not prompt.strip():
-            raise HTTPException(400, "prompt が必要です")
+        if not prompt.strip() and not chain_texts:
+            raise HTTPException(400, "prompt(または prompts)が必要です")
         work.mkdir(parents=True)
-        (work / "prompt.txt").write_text(workflow.build_t2va_prompt(prompt), encoding="utf-8")
+        (work / "prompt.txt").write_text("\n\n----\n\n".join(workflow.build_t2va_prompt(t) for t in (chain_texts or [prompt])), encoding="utf-8")
         job = workflow.JobState(job_id)
         jobs[job_id] = job
-        asyncio.create_task(workflow.run_t2va_job(job, backend, work, prompt=prompt.strip(), seconds=seconds, width=w, height=h,
-                                                  steps=steps, seed=seed, vf=vf))
+        asyncio.create_task(workflow.run_t2va_job(job, backend, work, prompt=chain_prompt, seconds=seconds, width=w, height=h,
+                                                  steps=steps, seed=seed, vf=vf, clip_seconds=clip_seconds, crf=crf))
+        return job.to_dict()
+    if mode == "fl2va":
+        first_up = next((im for im in image if im.filename), None)
+        last_up = last_image if (last_image is not None and last_image.filename) else None
+        if first_up is None and last_up is None:
+            raise HTTPException(400, "fl2va には最初のコマ(image)か最後のコマ(last_image)が必要です")
+        if keyframe_fit not in workflow.KEYFRAME_FIT:
+            raise HTTPException(400, f"keyframe_fit は {list(workflow.KEYFRAME_FIT)} から")
+        work.mkdir(parents=True)
+        (work / "prompt.txt").write_text("\n\n----\n\n".join(workflow.build_t2va_prompt(t) for t in (chain_texts or [prompt])), encoding="utf-8")
+        first = last = None
+        if first_up is not None:
+            first = work / f"image{Path(first_up.filename or 'x.png').suffix or '.png'}"; first.write_bytes(await first_up.read())
+        if last_up is not None:
+            last = work / f"last_image{Path(last_up.filename or 'x.png').suffix or '.png'}"; last.write_bytes(await last_up.read())
+        job = workflow.JobState(job_id)
+        jobs[job_id] = job
+        asyncio.create_task(workflow.run_fl2va_job(job, backend, work, prompt=chain_prompt, first=first, last=last, seconds=seconds,
+                                                   width=w, height=h, steps=steps, seed=seed, vf=vf, fit=keyframe_fit,
+                                                   clip_seconds=clip_seconds, crf=crf))
         return job.to_dict()
     if mode != "ref2va":
-        raise HTTPException(400, "mode は t2va / ref2va")
-    if image is None:
-        raise HTTPException(400, "ref2va には参照画像が必要です")
+        raise HTTPException(400, "mode は t2va / ref2va / fl2va")
+    image = [im for im in image if im.filename]
+    if not image:
+        raise HTTPException(400, "ref2va には参照画像が必要です(1 枚か複数枚。順に <Picture 1>, <Picture 2>, …)")
     if shot not in workflow.SHOT:
         raise HTTPException(400, f"shot は {list(workflow.SHOT)} から")
     if pins not in workflow.PINS:
         raise HTTPException(400, f"pins は {list(workflow.PINS)} から")
-    if audio is None and not text.strip():
-        raise HTTPException(400, "音声ファイルか文章のどちらかが必要です")
     work.mkdir(parents=True)
-    (work / "prompt.txt").write_text(workflow.build_prompt(prompt, shot), encoding="utf-8")
-    img = work / f"image{Path(image.filename or 'x.png').suffix or '.png'}"
-    img.write_bytes(await image.read())
+    (work / "prompt.txt").write_text(workflow.build_prompt(prompt, shot, with_audio=audio is not None or bool(text.strip()), n_refs=len(image)),
+                                     encoding="utf-8")
+    img = []
+    for k, im in enumerate(image):
+        dst = work / (f"image{Path(im.filename or 'x.png').suffix or '.png'}" if k == 0 else f"image-{k}{Path(im.filename or 'x.png').suffix or '.png'}")
+        dst.write_bytes(await im.read()); img.append(dst)
     if audio is not None:
         aud = work / f"input{Path(audio.filename or 'x.wav').suffix or '.wav'}"
         aud.write_bytes(await audio.read())
-    else:
+    elif text.strip():
         aud = await synthesize(text.strip(), work / "tts.wav")
+    else:
+        aud = None   # 画像だけの ref2va: 長さは seconds、音も H3 が作る
     job = workflow.JobState(job_id)
     jobs[job_id] = job
     asyncio.create_task(workflow.run_job(job, backend, work, image=img, audio=aud, width=w, height=h, steps=steps or 3, seed=seed,
                                          pins=pins, vf=vf, prompt=prompt, shot=shot, vocal_lock=vocal_lock,
-                                         clip_seconds=clip_seconds, ref_crop=ref_crop))
+                                         clip_seconds=clip_seconds, ref_crop=ref_crop, seconds=seconds, crf=crf))
     return job.to_dict()
 
 
