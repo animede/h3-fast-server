@@ -94,8 +94,47 @@ PROFILES = {
 }
 
 
+# VRAM の大きさ → 1 クリップの予算(潜在トークン = 幅/16 × 高さ/16 × Sol の固定長 T)。
+# 常駐 22.7GB に denoise の活性化がトークン数に応じて乗る(実測は docs/design.md「VRAM の大きさに応じた予算」)。
+# 上限の形の例: 3520 = 1280×704 / 704×1280、4800 = 1280×960、3072 = 1024×768。T は 52 / 72 / 102(7.25 / 10 / 14.37s)。
+VRAM_BUDGETS: tuple[tuple[float, int], ...] = (
+    (32.0, 3520 * 52),     # 1280×704 7.25s(ピーク 28.8GB、30GiB の模擬で通る)
+    (48.0, 3520 * 102),    # 1280×704 14.37s
+    (64.0, 4800 * 102),    # 1280×960 14.37s
+    (80.0, 4800 * 102),
+    (96.0, 4800 * 102),
+)
+
+
+def detect_vram_gib() -> float | None:
+    """使える VRAM(GiB)。H3FAST_VRAM_GIB で上書き、H3FAST_VRAM_CAP_GIB があればその値、無ければ GPU 0 の容量。"""
+    for key in ("H3FAST_VRAM_GIB", "H3FAST_VRAM_CAP_GIB"):
+        v = os.getenv(key, "").strip()
+        if v:
+            return float(v)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / 2**30
+    except Exception:   # noqa: BLE001  torch 無し / GPU 無し(gateway モードなど)
+        pass
+    return None
+
+
+def budget_for_vram(vram_gib: float | None) -> int:
+    """VRAM の大きさに応じた予算。表の「その容量以下で最大の段」を選ぶ(32GB 未満は 32GB の段)。"""
+    if vram_gib is None:
+        return VRAM_BUDGETS[0][1]
+    chosen = VRAM_BUDGETS[0][1]
+    for gib, tokens in VRAM_BUDGETS:
+        if vram_gib + 0.5 >= gib:   # 31.8GiB の 32GB 級を 32 の段に入れる
+            chosen = tokens
+    return chosen
+
+
 def resolve_profile(name: str | None = None) -> Profile:
-    """H3FAST_PROFILE(既定 32gb-blackwell)のプロファイルに、環境変数の上書き(H3FAST_LORA_REF = 4step / 8step)を当てる。"""
+    """H3FAST_PROFILE(既定 32gb-blackwell)のプロファイルに、環境変数の上書きを当てる:
+    H3FAST_LORA_REF(4step / 8step)、予算は VRAM の大きさから(H3FAST_MAX_TOKENS で直接指定も可)。"""
     import dataclasses
 
     prof = PROFILES[name or os.getenv("H3FAST_PROFILE", "32gb-blackwell")]
@@ -104,7 +143,9 @@ def resolve_profile(name: str | None = None) -> Profile:
         if lora_ref not in LORA_REF_FILES:
             raise ValueError(f"H3FAST_LORA_REF は {list(LORA_REF_FILES)} から: {lora_ref}")
         prof = dataclasses.replace(prof, lora_ref=lora_ref)
-    return prof
+    mt = os.getenv("H3FAST_MAX_TOKENS", "").strip()
+    max_tokens = int(mt) if mt else budget_for_vram(detect_vram_gib())
+    return dataclasses.replace(prof, max_tokens=max_tokens)
 
 # 量子化キャッシュ・TE キャッシュの置き場。当面は diffusers-movie-server のものを共用する(配布しない前提、設計 §決めたこと)。
 PREQUANT_DIR = Path(os.getenv("H3FAST_PREQUANT_DIR", str(Path.home() / "diffusers-movie-server/backends/minimax-h3/models/prequant")))
@@ -213,8 +254,19 @@ def check_shape(width: int, height: int, seconds: float, profile: Profile) -> in
     if width % 32 or height % 32 or width < 256 or height < 256:
         raise ValueError(f"幅・高さは 32 の倍数で 256 以上({width}x{height} は不可)")
     pad_t = profile.pad_t_for(seconds)
-    tokens = (width // 16) * (height // 16) * pad_t
+    per_frame = (width // 16) * (height // 16)
+    tokens = per_frame * pad_t
     if tokens > profile.max_tokens:
         raise ValueError(f"{width}x{height} × {seconds}s は予算を超える(潜在 {tokens} > {profile.max_tokens}。"
-                         f"1280×704 / 1024×768 は 7.25s まで、1024×576 / 768×576 は 10s まで、768×448 / 640×480 / 640×352 は 14.37s まで)")
+                         f"この形は {max_seconds_for(width, height, profile) or '2.3 秒でも不可'} まで。予算は VRAM の大きさで決まる)")
     return pad_t
+
+
+def max_seconds_for(width: int, height: int, profile: Profile) -> float | None:
+    """この形で予算に収まる最長の級の秒数。どの級も入らなければ None。"""
+    per_frame = (width // 16) * (height // 16)
+    best = None
+    for sec, t in profile.length_classes:
+        if per_frame * t <= profile.max_tokens:
+            best = sec
+    return best
