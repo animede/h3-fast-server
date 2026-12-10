@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import json
 import os
 import time
 from pathlib import Path
@@ -133,6 +134,12 @@ class FastEngine:
         self._variant = "base"; pipe.scheduler.set_shift(C.VIDEO_SHIFT_BASE)
         t_b = time.time(); logger.info("transformer (base) resident (LoRA %d layers, compiled, %.1fs; ref parked). %s", nb, t_b - t_tr, _gpu())
         pins._install_last_pin_hook()
+        self._load_known_shapes()
+        for k in self.sol._dec._engines:   # 起動時の暖機で組んだ形
+            self._remember_shape(tuple(k))
+        logger.info("Sol shapes known on this machine: %d(%s)。予算: 定常 %d / 初回構築 %d トークン(VRAM %s GiB)",
+                    len(self._known_shapes), C.SHAPES_FILE, p.max_tokens, p.max_tokens_first,
+                    f"{C.detect_vram_gib():.1f}" if C.detect_vram_gib() else "?")
         self.pipe = pipe; self.loaded = True
         logger.info("engine ready in %.1fs. %s", time.time() - t0, _gpu())
         torch.cuda.reset_peak_memory_stats(DEVICE)  # 以後の peak_vram_gb は生成のもの(読み込み時の一時ピークを含めない)
@@ -156,9 +163,34 @@ class FastEngine:
         logger.info("variant -> %s (%.2fs). %s", variant, dt, _gpu())
         return dt
 
+    # ---- 一度組んだ Sol の形の記録(初回構築の予算を当てるかどうか)----
+    def known_shapes(self) -> frozenset:
+        built = set(getattr(self, "_known_shapes", set()))
+        if self.sol is not None:
+            built.update(tuple(k) for k in self.sol._dec._engines)
+        return frozenset(built)
+
+    def _load_known_shapes(self) -> None:
+        self._known_shapes: set[tuple[int, int, int]] = set()
+        try:
+            if C.SHAPES_FILE.is_file():
+                self._known_shapes = {tuple(x) for x in json.loads(C.SHAPES_FILE.read_text())}
+        except (OSError, ValueError) as exc:
+            logger.warning("sol_shapes.json を読めない(%s)。初回構築の予算で始める", exc)
+
+    def _remember_shape(self, key: tuple[int, int, int]) -> None:
+        if key in self._known_shapes:
+            return
+        self._known_shapes.add(key)
+        try:
+            C.SHAPES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            C.SHAPES_FILE.write_text(json.dumps(sorted(self._known_shapes)))
+        except OSError as exc:
+            logger.warning("sol_shapes.json を書けない: %s", exc)
+
     def _check_shape(self, width: int, height: int, seconds: float) -> int:
         """形・長さの検査。戻り値はこのクリップの Sol 固定長 T(長さの級)。"""
-        return C.check_shape(width, height, seconds, self.p)
+        return C.check_shape(width, height, seconds, self.p, self.known_shapes())
 
     def _ensure_sol_shape(self, width: int, height: int, pad_t: int) -> float:
         """Sol の高速実行体は 1 つだけ常駐。形 (T,H,W) が違えば古いものを捨ててから作り直す。decode_lock の中で呼ぶ。
@@ -185,6 +217,7 @@ class FastEngine:
                 dec.model.to("cpu")
             torch.cuda.synchronize(DEVICE); torch.cuda.empty_cache()
         dt = time.time() - t0
+        self._remember_shape(key)
         logger.info("Sol engine rebuilt for (T,H,W)=%s in %.2fs (weights %s). %s", key, dt,
                     "shared" if shared else "fp32 model moved in", _gpu())
         return dt

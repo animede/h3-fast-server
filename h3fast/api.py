@@ -133,7 +133,7 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
     else:
         clip = seconds if seconds <= workflow.MAX_T2VA_SECONDS else min(clip_seconds, workflow.MAX_T2VA_SECONDS)
     try:
-        C.check_shape(w, h, max(clip, workflow.MIN_CLIP_SECONDS), profile)
+        C.check_shape(w, h, max(clip, workflow.MIN_CLIP_SECONDS), profile, backend.known_shapes())
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if quality not in C.QUALITY:
@@ -210,7 +210,7 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
 @app.get("/api/presets")
 async def list_presets():
     """画角のプリセット一覧(生成の形 canvas、配信サイズ out、このプロファイルで使える最長秒 max_seconds。None は予算外)。"""
-    return C.presets(backend.profile if BACKEND_KIND == "native" else C.PROFILES["32gb-blackwell"])
+    return C.presets(backend.profile if BACKEND_KIND == "native" else C.PROFILES["32gb-blackwell"], backend.known_shapes())
 
 
 @app.post("/api/prepare")

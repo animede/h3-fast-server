@@ -53,6 +53,7 @@ class Profile:
     # 1 クリップの予算(潜在/コマ × T)。3520×52 = 1280×704 の 7.25 秒(実測ピーク 28.5GB、時間分割あり)。これ以上は 32GB で未確認。
     # 1024×768 7.25s(159,744)は 25.9GB、1024×576 7.25s(119,808)は 24.4GB(2026-12-09)
     max_tokens: int = 3520 * 52
+    max_tokens_first: int = 3520 * 52   # その形を初めて組むときの予算(resolve_profile が VRAM から入れる)
     vram_timeshare: bool = True         # denoise の間は Sol の作業領域を解放し、decode の間は transformer を退避する(ピーク −4〜12GB、+0.5s)
     ref_short_edge: int = 768
     quant: str = "ck-nvfp4"             # transformer_ref
@@ -94,16 +95,28 @@ PROFILES = {
 }
 
 
-# VRAM の大きさ → 1 クリップの予算(潜在トークン = 幅/16 × 高さ/16 × Sol の固定長 T)。
-# 常駐 22.7GB に denoise の活性化がトークン数に応じて乗る(実測は docs/design.md「VRAM の大きさに応じた予算」)。
-# 上限の形の例: 3520 = 1280×704 / 704×1280、4800 = 1280×960、3072 = 1024×768。T は 52 / 72 / 102(7.25 / 10 / 14.37s)。
-VRAM_BUDGETS: tuple[tuple[float, int], ...] = (
-    (32.0, 3520 * 52),     # 1280×704 7.25s(ピーク 28.8GB、30GiB の模擬で通る)
-    (48.0, 3520 * 102),    # 1280×704 14.37s
-    (64.0, 4800 * 102),    # 1280×960 14.37s
-    (80.0, 4800 * 102),
-    (96.0, 4800 * 102),
-)
+# ---- VRAM の大きさ → 1 クリップの予算(潜在トークン N = 幅/16 × 高さ/16 × Sol の固定長 T)----
+# 実測(2026-12-10、docs/design.md「VRAM の大きさに応じた予算」): ピークは denoise ではなく Sol の復号で、
+#   定常(その形の実行体が構築済み、transformer は退避済み): 4.8GB + 131KB × N
+#   その形の初回構築(quack の JIT が走る。結果は ~/.quack/cache に残り、2 回目からは定常): 5.2GB + 181KB × N
+#   denoise: 18.6GB + 47KB × N(常に復号より小さい)
+# 数値は PyTorch の確保量(1e9 の GB)。GPU 全体はこれに確保器の外(CUDA コンテキスト・カーネル、約 1GiB)が乗る。
+DECODE_BASE_GB, DECODE_PER_TOKEN_GB = 4.8, 0.131e-3
+FIRST_BASE_GB, FIRST_PER_TOKEN_GB = 5.2, 0.181e-3
+VRAM_OVERHEAD_GB = 2.0          # 確保器の外 + 余白
+TOKENS_HARD_MAX = 4800 * 102    # 1280×960 の 14.37s(H3 の 360 コマと Sol の級の上限。これより大きい形は未計測)
+
+
+def usable_gb(vram_gib: float) -> float:
+    return vram_gib * (2**30 / 1e9) - VRAM_OVERHEAD_GB
+
+
+def budget_tokens(vram_gib: float | None, first_build: bool = False) -> int:
+    """この VRAM で 1 クリップに使える潜在トークン数。first_build=True はその形を初めて組むときの予算(JIT の一時領域込み)。"""
+    if vram_gib is None:
+        vram_gib = 31.8
+    base, per = (FIRST_BASE_GB, FIRST_PER_TOKEN_GB) if first_build else (DECODE_BASE_GB, DECODE_PER_TOKEN_GB)
+    return max(0, min(TOKENS_HARD_MAX, int((usable_gb(vram_gib) - base) / per)))
 
 
 def detect_vram_gib() -> float | None:
@@ -121,17 +134,6 @@ def detect_vram_gib() -> float | None:
     return None
 
 
-def budget_for_vram(vram_gib: float | None) -> int:
-    """VRAM の大きさに応じた予算。表の「その容量以下で最大の段」を選ぶ(32GB 未満は 32GB の段)。"""
-    if vram_gib is None:
-        return VRAM_BUDGETS[0][1]
-    chosen = VRAM_BUDGETS[0][1]
-    for gib, tokens in VRAM_BUDGETS:
-        if vram_gib + 0.5 >= gib:   # 31.8GiB の 32GB 級を 32 の段に入れる
-            chosen = tokens
-    return chosen
-
-
 def resolve_profile(name: str | None = None) -> Profile:
     """H3FAST_PROFILE(既定 32gb-blackwell)のプロファイルに、環境変数の上書きを当てる:
     H3FAST_LORA_REF(4step / 8step)、予算は VRAM の大きさから(H3FAST_MAX_TOKENS で直接指定も可)。"""
@@ -144,10 +146,14 @@ def resolve_profile(name: str | None = None) -> Profile:
             raise ValueError(f"H3FAST_LORA_REF は {list(LORA_REF_FILES)} から: {lora_ref}")
         prof = dataclasses.replace(prof, lora_ref=lora_ref)
     mt = os.getenv("H3FAST_MAX_TOKENS", "").strip()
-    max_tokens = int(mt) if mt else budget_for_vram(detect_vram_gib())
-    return dataclasses.replace(prof, max_tokens=max_tokens)
+    if mt:
+        return dataclasses.replace(prof, max_tokens=int(mt), max_tokens_first=int(mt))
+    vram = detect_vram_gib()
+    return dataclasses.replace(prof, max_tokens=budget_tokens(vram), max_tokens_first=budget_tokens(vram, first_build=True))
 
 # 量子化キャッシュ・TE キャッシュの置き場。当面は diffusers-movie-server のものを共用する(配布しない前提、設計 §決めたこと)。
+# この機械で一度組んだ Sol の形 (T,H,W) の記録。quack の JIT キャッシュ(~/.quack/cache)と対で「初回構築」かどうかの判定に使う
+SHAPES_FILE = Path(os.getenv("H3FAST_SHAPES_FILE", str(Path.home() / ".cache/h3fast/sol_shapes.json")))
 PREQUANT_DIR = Path(os.getenv("H3FAST_PREQUANT_DIR", str(Path.home() / "diffusers-movie-server/backends/minimax-h3/models/prequant")))
 TE_CACHE_DIR = PREQUANT_DIR / "te_bnb-4bit_prune1"
 REF_CACHE_DIR = PREQUANT_DIR / "transformer_ref_pruned_ck_nvfp4"
@@ -170,7 +176,7 @@ def apply_env_defaults(profile: Profile) -> None:
 
 
 # ---- 画角のプリセット(配信の標準サイズ) ----
-# 生成は 32 の倍数の形(gen)。16:9 の 768 / 1280 は 32 の倍数に乗らないので最寄りで作り、書き出し(mux)で配信サイズ(out)に拡縮する
+# 生成は 32 の倍数の形(gen)。16:9 の 768 / 1280 / 1344 と 4:3 の 1344 は 32 の倍数に乗らないので最寄りで作り、書き出し(mux)で配信サイズ(out)に拡縮する
 # (差は 2〜4%、見た目に出ない)。4:3 と 1024×576 は配信サイズそのまま。縦はそれぞれの転置(スマホ縦・TikTok = 9:16、3:4)。
 # 長さの上限(どの級まで使えるか)は max_tokens から決まる(presets() が計算する)。
 @dataclass(frozen=True)
@@ -192,8 +198,10 @@ class Preset:
 def _presets() -> dict[str, Preset]:
     # 横 16:9 と 4:3 を定義し、縦はそれぞれの転置で作る
     land = {
-        "16:9": {640: ((640, 352), (640, 360)), 768: ((768, 448), (768, 432)), 1024: ((1024, 576), (1024, 576)), 1280: ((1280, 704), (1280, 720))},
-        "4:3": {640: ((640, 480), (640, 480)), 768: ((768, 576), (768, 576)), 1024: ((1024, 768), (1024, 768)), 1280: ((1280, 960), (1280, 960))},
+        "16:9": {640: ((640, 352), (640, 360)), 768: ((768, 448), (768, 432)), 1024: ((1024, 576), (1024, 576)), 1280: ((1280, 704), (1280, 720)),
+                 1344: ((1344, 768), (1344, 756))},
+        "4:3": {640: ((640, 480), (640, 480)), 768: ((768, 576), (768, 576)), 1024: ((1024, 768), (1024, 768)), 1280: ((1280, 960), (1280, 960)),
+                1344: ((1344, 1024), (1344, 1008))},
     }
     flip = {"16:9": "9:16", "4:3": "3:4"}
     out: dict[str, Preset] = {}
@@ -217,20 +225,37 @@ QUALITY: dict[str, dict] = {
 }
 
 
-def preset_max_seconds(preset: Preset, profile: Profile) -> float | None:
+def preset_max_seconds(preset: Preset, profile: Profile, known_shapes: frozenset = frozenset()) -> float | None:
     """このプリセットで使える最長の級(秒)。予算に入る級が無ければ None(= このプロファイルでは使えない)。"""
     w, h = preset.gen
-    best = None
-    for sec, t in profile.length_classes:
-        if (w // 16) * (h // 16) * t <= profile.max_tokens:
-            best = sec
-    return best
+    return max_seconds_for(w, h, profile, known_shapes)
 
 
-def presets(profile: Profile) -> list[dict]:
-    """GUI / API 向けの一覧。使えないものも載せる(max_seconds=None)。"""
+def shape_key(width: int, height: int, pad_t: int) -> tuple[int, int, int]:
+    """Sol の実行体の鍵 (T, H, W)(潜在の寸法)。"""
+    return (pad_t, height // 16, width // 16)
+
+
+def tokens_budget(profile: Profile, width: int, height: int, pad_t: int, known_shapes: frozenset) -> int:
+    """この形に適用する予算。構築済み(known)なら定常、初めてなら初回構築の予算。"""
+    return profile.max_tokens if shape_key(width, height, pad_t) in known_shapes else profile.max_tokens_first
+
+
+class _AllKnown(frozenset):
+    """「全部構築済み」として扱う番兵(max_seconds_prepared の計算用)。"""
+    def __contains__(self, item) -> bool:
+        return True
+
+
+_ALL_KNOWN = _AllKnown()
+
+
+def presets(profile: Profile, known_shapes: frozenset = frozenset()) -> list[dict]:
+    """GUI / API 向けの一覧。使えないものも載せる(max_seconds=None)。max_seconds は今の状態(初めての形は初回構築の予算)、
+    max_seconds_prepared はその形を一度組んだ後(定常の予算)の値。"""
     return [{"id": p.id, "aspect": p.aspect, "long_edge": p.long_edge, "canvas": f"{p.gen[0]}x{p.gen[1]}",
-             "out": f"{p.out[0]}x{p.out[1]}", "max_seconds": preset_max_seconds(p, profile)} for p in PRESETS.values()]
+             "out": f"{p.out[0]}x{p.out[1]}", "max_seconds": preset_max_seconds(p, profile, known_shapes),
+             "max_seconds_prepared": preset_max_seconds(p, profile, _ALL_KNOWN)} for p in PRESETS.values()]
 
 
 def align_num_frames(n: int) -> int:
@@ -249,24 +274,31 @@ def num_frames_to_latents(n: int) -> int:
     return 5 * (n // 17) + 2
 
 
-def check_shape(width: int, height: int, seconds: float, profile: Profile) -> int:
-    """形と長さの検査。戻り値はこのクリップの Sol 固定長 T。幅・高さは 32 の倍数(H3 の制約)、潜在/コマ × T は予算以内。"""
+def check_shape(width: int, height: int, seconds: float, profile: Profile, known_shapes: frozenset = frozenset()) -> int:
+    """形と長さの検査。戻り値はこのクリップの Sol 固定長 T。幅・高さは 32 の倍数(H3 の制約)、潜在/コマ × T は予算以内。
+    予算は VRAM の大きさから(定常)。その形 (T,H,W) を初めて組むときは quack の JIT の一時領域ぶん厳しい予算(初回構築)を使う。"""
     if width % 32 or height % 32 or width < 256 or height < 256:
         raise ValueError(f"幅・高さは 32 の倍数で 256 以上({width}x{height} は不可)")
     pad_t = profile.pad_t_for(seconds)
     per_frame = (width // 16) * (height // 16)
     tokens = per_frame * pad_t
-    if tokens > profile.max_tokens:
-        raise ValueError(f"{width}x{height} × {seconds}s は予算を超える(潜在 {tokens} > {profile.max_tokens}。"
-                         f"この形は {max_seconds_for(width, height, profile) or '2.3 秒でも不可'} まで。予算は VRAM の大きさで決まる)")
+    known = shape_key(width, height, pad_t) in known_shapes
+    budget = profile.max_tokens if known else profile.max_tokens_first
+    if tokens > budget:
+        if not known and tokens <= profile.max_tokens:
+            hint = ("この形は定常なら入るが、初回構築(quack の JIT)の一時領域ぶんが足りない。"
+                    "大きい GPU で一度 /api/prepare を通して ~/.quack/cache と sol_shapes.json を持ってくれば使える")
+        else:
+            hint = f"この形は {max_seconds_for(width, height, profile, known_shapes) or '2.3 秒でも不可'} まで。予算は VRAM の大きさで決まる"
+        raise ValueError(f"{width}x{height} × {seconds}s は予算を超える(潜在 {tokens} > {budget}。{hint})")
     return pad_t
 
 
-def max_seconds_for(width: int, height: int, profile: Profile) -> float | None:
+def max_seconds_for(width: int, height: int, profile: Profile, known_shapes: frozenset = frozenset()) -> float | None:
     """この形で予算に収まる最長の級の秒数。どの級も入らなければ None。"""
     per_frame = (width // 16) * (height // 16)
     best = None
     for sec, t in profile.length_classes:
-        if per_frame * t <= profile.max_tokens:
+        if per_frame * t <= tokens_budget(profile, width, height, t, known_shapes):
             best = sec
     return best

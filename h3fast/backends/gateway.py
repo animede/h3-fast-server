@@ -28,6 +28,9 @@ class GatewayBackend:
         self.preset = preset or os.getenv("H3FAST_GATEWAY_PRESET", "realtime-ref2va-lx4-32gb")
         self.poll = poll
 
+    def known_shapes(self) -> frozenset:
+        return frozenset()   # 形の予算は movie-server 側が持つ
+
     async def upload(self, path: Path) -> str:
         async with httpx.AsyncClient(timeout=180) as c:
             with path.open("rb") as f:
