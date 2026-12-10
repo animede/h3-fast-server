@@ -119,6 +119,10 @@ venv/bin/python scripts/prewarm_presets.py --only 16:9-768,9:16-768
 | `TTS_URL` / `TTS_SPEAKER_ID` | `http://127.0.0.1:10101` / `888753760` | AivisSpeech (text-to-speech for ref2va) |
 | `CUDA_VISIBLE_DEVICES` | — | pick one GPU on multi-GPU machines |
 | `H3FAST_VRAM_CAP_GIB` | — | cap on PyTorch's allocation (GiB), to emulate a smaller GPU on a larger one (e.g. 30 for a 32GB card) |
+| `H3FAST_VRAM_GIB` | GPU 0's capacity | VRAM (GiB) the budget is computed from; the shape × length limits follow from it (table in docs/design.md) |
+| `H3FAST_MAX_TOKENS` | from VRAM | set the per-clip latent-token limit directly (w/16 × h/16 × T) |
+| `H3FAST_AUTOTUNE_CLONES` | `1` | how many cloned input sets quack's autotuner keeps when a new shape is first built. 1 makes the first-build peak equal to steady state; 0 = quack's default (4 sets, +50KB per token) |
+| `H3FAST_SHAPES_FILE` | `~/.cache/h3fast/sol_shapes.json` | record of Sol shapes already built on this machine (decides whether the first-build budget applies) |
 
 ### 5. Check
 

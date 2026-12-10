@@ -97,14 +97,25 @@ PROFILES = {
 
 # ---- VRAM の大きさ → 1 クリップの予算(潜在トークン N = 幅/16 × 高さ/16 × Sol の固定長 T)----
 # 実測(2026-12-10、docs/design.md「VRAM の大きさに応じた予算」): ピークは denoise ではなく Sol の復号で、
-#   定常(その形の実行体が構築済み、transformer は退避済み): 4.8GB + 131KB × N
-#   その形の初回構築(quack の JIT が走る。結果は ~/.quack/cache に残り、2 回目からは定常): 5.2GB + 181KB × N
+#   定常(その形の実行体が構築済み、transformer は退避済み): 4.8GB + 131KB × N(1344×1024 14.37s = 548k で 76.6GB、式どおり)
+#   その形の初回構築(quack の JIT の自動調整が走る)は GEMM の入力の複製を n 組持つぶん増える。既定 n=1(sol.py が quack に
+#   かける制限、H3FAST_AUTOTUNE_CLONES)では定常と同じ(1344×768 14.37s: 79.8 → 58.7GB)。quack の素(n=4)なら +50KB × N。
 #   denoise: 18.6GB + 47KB × N(常に復号より小さい)
 # 数値は PyTorch の確保量(1e9 の GB)。GPU 全体はこれに確保器の外(CUDA コンテキスト・カーネル、約 1GiB)が乗る。
 DECODE_BASE_GB, DECODE_PER_TOKEN_GB = 4.8, 0.131e-3
-FIRST_BASE_GB, FIRST_PER_TOKEN_GB = 5.2, 0.181e-3
-VRAM_OVERHEAD_GB = 2.0          # 確保器の外 + 余白
-TOKENS_HARD_MAX = 4800 * 102    # 1280×960 の 14.37s(H3 の 360 コマと Sol の級の上限。これより大きい形は未計測)
+CLONE_PER_TOKEN_GB = 0.0125e-3   # 自動調整の複製 1 組あたり(4 組で +50KB/N の実測から)
+VRAM_OVERHEAD_GB = 2.0           # 確保器の外 + 余白
+TOKENS_HARD_MAX = 5376 * 102     # 1344×1024 の 14.37s(実測した最大。これより大きい形は未計測)
+
+
+def autotune_clones() -> int:
+    """quack の自動調整が持つ入力の複製の組数(H3FAST_AUTOTUNE_CLONES、既定 1。0 は制限なし = quack の既定 4)。"""
+    n = int(os.getenv("H3FAST_AUTOTUNE_CLONES", "1") or 0)
+    return n if n > 0 else 4
+
+
+def first_build_per_token_gb() -> float:
+    return DECODE_PER_TOKEN_GB + CLONE_PER_TOKEN_GB * max(0, autotune_clones() - 1)
 
 
 def usable_gb(vram_gib: float) -> float:
@@ -115,8 +126,8 @@ def budget_tokens(vram_gib: float | None, first_build: bool = False) -> int:
     """この VRAM で 1 クリップに使える潜在トークン数。first_build=True はその形を初めて組むときの予算(JIT の一時領域込み)。"""
     if vram_gib is None:
         vram_gib = 31.8
-    base, per = (FIRST_BASE_GB, FIRST_PER_TOKEN_GB) if first_build else (DECODE_BASE_GB, DECODE_PER_TOKEN_GB)
-    return max(0, min(TOKENS_HARD_MAX, int((usable_gb(vram_gib) - base) / per)))
+    per = first_build_per_token_gb() if first_build else DECODE_PER_TOKEN_GB
+    return max(0, min(TOKENS_HARD_MAX, int((usable_gb(vram_gib) - DECODE_BASE_GB) / per)))
 
 
 def detect_vram_gib() -> float | None:

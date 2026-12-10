@@ -119,6 +119,10 @@ venv/bin/python scripts/prewarm_presets.py --only 16:9-768,9:16-768
 | `TTS_URL` / `TTS_SPEAKER_ID` | `http://127.0.0.1:10101` / `888753760` | AivisSpeech(ref2va の文章読み上げ) |
 | `CUDA_VISIBLE_DEVICES` | — | 複数 GPU のときは 1 枚に絞る |
 | `H3FAST_VRAM_CAP_GIB` | — | PyTorch の確保量の上限(GiB)。大きい GPU で小さい GPU を模擬するとき(例 30 で 32GB 級) |
+| `H3FAST_VRAM_GIB` | GPU 0 の容量 | 予算を決める VRAM(GiB)。形 × 長さの上限はこれから計算する(docs/design.md の表) |
+| `H3FAST_MAX_TOKENS` | VRAM から | 1 クリップの潜在トークンの上限を直接指定(幅/16 × 高さ/16 × T) |
+| `H3FAST_AUTOTUNE_CLONES` | `1` | 初めての形で走る quack の自動調整が持つ入力の複製の組数。1 で初回のピークが定常と同じになる。0 は quack の既定(4 組、+50KB/トークン) |
+| `H3FAST_SHAPES_FILE` | `~/.cache/h3fast/sol_shapes.json` | この機械で一度組んだ Sol の形の記録(初回構築の予算を当てるかどうか) |
 
 ### 5. 動作確認
 
