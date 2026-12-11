@@ -28,6 +28,7 @@ LORA_REPO = "lightx2v/Minimax-h3-Turbo"
 LORA_REF_FILES = {
     "4step": ("minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors", 0.05),     # metadata 0.0625 × 0.8
     "8step": ("minimax_h3_ref2v_turbo_8step_v1.1_768p_bf16.safetensors", 0.0625),
+    "8step-v1.0": ("minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors", 0.0625),   # 切り分け用(gateway の「高速」と同じ版)
 }
 LORA_FILE_BASE = "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors"   # t2va / fl2va 用(t2v 専用の蒸留 LoRA は無い)
 FPS = 24
