@@ -62,7 +62,7 @@ diffusers・SageAttention・comfy-kitchen(依存を引かない)は先に入れ�
 | `MiniMaxAI/MiniMax-H3` | vae / audio_vae / scheduler / tokenizer / processor(text_encoder 32B は量子化キャッシュから読むので本体は使わない) |
 | `multimodalart/MiniMax-H3-Pruned` | transformer の remote code と config(重みは量子化キャッシュ側。初回のキャッシュ作成時だけ bf16 38GB を使う) |
 | `Efficient-Large-Model/Sol-H3-VAE` | 高速デコーダ(`code/` と重み) |
-| `lightx2v/Minimax-h3-Turbo` | 蒸留 LoRA(ref2va: 8step v1.1 既定 / 4step v1.0、t2va・fl2va: fl2v 4step v1.0) |
+| `lightx2v/Minimax-h3-Turbo` | 蒸留 LoRA(ref2va: 8step v1.0 既定 / 8step v1.1・4step v1.0 は選択肢、t2va・fl2va: fl2v 4step v1.0。起動時に自動取得) |
 
 モデルと重みはこのリポジトリでは再配布しない。必要なら `huggingface-cli login` を先に。
 
