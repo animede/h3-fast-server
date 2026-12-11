@@ -114,7 +114,7 @@ venv/bin/python scripts/prewarm_presets.py --only 16:9-768,9:16-768
 | `H3FAST_BACKEND` | `native` | `native` = 常駐エンジン / `gateway` = movie-server 経由 |
 | `H3FAST_PREQUANT_DIR` | movie-server の `models/prequant` | 量子化キャッシュの置き場 |
 | `H3FAST_PROFILE` | `32gb-blackwell` | 既定の形(352×640)。`32gb-blackwell-landscape` は 640×352 |
-| `H3FAST_LORA_REF` | `8step` | ref2va の蒸留 LoRA(`4step` / `8step`) |
+| `H3FAST_LORA_REF` | `8step` | ref2va の蒸留 LoRA(`4step` / `8step` = 8step v1.0 / `8step-v1.1`。v1.1 はアニメ調で暗転することがある) |
 | `HOST` / `PORT` | `127.0.0.1` / `8795` | 待ち受け |
 | `TTS_URL` / `TTS_SPEAKER_ID` | `http://127.0.0.1:10101` / `888753760` | AivisSpeech(ref2va の文章読み上げ) |
 | `CUDA_VISIBLE_DEVICES` | — | 複数 GPU のときは 1 枚に絞る |

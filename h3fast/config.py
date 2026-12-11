@@ -24,10 +24,12 @@ PRUNED_REPO = "multimodalart/MiniMax-H3-Pruned"
 LORA_REPO = "lightx2v/Minimax-h3-Turbo"
 # ref2va の蒸留 LoRA(Profile.lora_ref で選ぶ。H3FAST_LORA_REF で上書き): (ファイル, 強度)
 #   4step: 2 回評価で最速。被写体(顔)に寄りやすく、全身を明記しても二重像が出る seed がある(design.md「顔のアップに寄る要因」)
-#   8step: 同じ 2 回評価で構図を守る(肯定形のショットサイズに従う)。強度は metadata の alpha/rank
+#   8step: 同じ 2 回評価で構図を守る(肯定形のショットサイズに従う)。強度は metadata の alpha/rank。版は v1.0
+#          (v1.1 は 6 seed 中 3 でアニメ調のカットが途中から暗くなり、後ろ姿の人に半透明の姿が重なる。story-studio の docs/h3fast-repro-20261211.md)
 LORA_REF_FILES = {
     "4step": ("minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors", 0.05),     # metadata 0.0625 × 0.8
-    "8step": ("minimax_h3_ref2v_turbo_8step_v1.1_768p_bf16.safetensors", 0.0625),
+    "8step": ("minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors", 0.0625),       # v1.0(既定。2026-12-11: v1.1 はアニメ調で暗転、後ろ姿に半透明の重なり)
+    "8step-v1.1": ("minimax_h3_ref2v_turbo_8step_v1.1_768p_bf16.safetensors", 0.0625),  # 比較用に残す
 }
 LORA_FILE_BASE = "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors"   # t2va / fl2va 用(t2v 専用の蒸留 LoRA は無い)
 FPS = 24
@@ -58,7 +60,7 @@ class Profile:
     quant: str = "ck-nvfp4"             # transformer_ref
     base_quant: str = "ck-w4a8"         # transformer(base)。NVFP4 化は bf16 pruned base の取得が要る(段階 B)
     nvfp4_keep_w4a8_layers: str = "attn.to_q,attn.to_k,attn.to_v"
-    lora_ref: str = "8step"             # LORA_REF_FILES のキー(2026-12-09: 構図を守る 8step を既定に。4step は H3FAST_LORA_REF=4step)
+    lora_ref: str = "8step"             # LORA_REF_FILES のキー(2026-12-09: 構図を守る 8step を既定に。12-11: 版を v1.1 → v1.0 に。4step / 8step-v1.1 は H3FAST_LORA_REF)
     attn_backend: str = "sage"
     video_vf: str | None = None         # 既定はフィルタ無し(hqdn3d はトーキングヘッド向けの任意指定)
     te_stream_window: int = 2
@@ -95,7 +97,7 @@ PROFILES = {
 
 
 def resolve_profile(name: str | None = None) -> Profile:
-    """H3FAST_PROFILE(既定 32gb-blackwell)のプロファイルに、環境変数の上書き(H3FAST_LORA_REF = 4step / 8step)を当てる。"""
+    """H3FAST_PROFILE(既定 32gb-blackwell)のプロファイルに、環境変数の上書き(H3FAST_LORA_REF = 4step / 8step / 8step-v1.1)を当てる。"""
     import dataclasses
 
     prof = PROFILES[name or os.getenv("H3FAST_PROFILE", "32gb-blackwell")]

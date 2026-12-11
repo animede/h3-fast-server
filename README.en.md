@@ -114,7 +114,7 @@ venv/bin/python scripts/prewarm_presets.py --only 16:9-768,9:16-768
 | `H3FAST_BACKEND` | `native` | `native` = resident engine / `gateway` = through movie-server |
 | `H3FAST_PREQUANT_DIR` | movie-server's `models/prequant` | where the quantized caches live |
 | `H3FAST_PROFILE` | `32gb-blackwell` | default shape (352×640). `32gb-blackwell-landscape` is 640×352 |
-| `H3FAST_LORA_REF` | `8step` | distilled LoRA for ref2va (`4step` / `8step`) |
+| `H3FAST_LORA_REF` | `8step` | distilled LoRA for ref2va (`4step` / `8step` = 8step v1.0 / `8step-v1.1`; v1.1 can darken anime-style clips mid-way) |
 | `HOST` / `PORT` | `127.0.0.1` / `8795` | listen address |
 | `TTS_URL` / `TTS_SPEAKER_ID` | `http://127.0.0.1:10101` / `888753760` | AivisSpeech (text-to-speech for ref2va) |
 | `CUDA_VISIBLE_DEVICES` | — | pick one GPU on multi-GPU machines |
