@@ -62,7 +62,7 @@ Install diffusers, SageAttention and comfy-kitchen (without its dependencies) fi
 | `MiniMaxAI/MiniMax-H3` | vae / audio_vae / scheduler / tokenizer / processor (the 32B text_encoder is read from the quantized cache, so the original is not loaded) |
 | `multimodalart/MiniMax-H3-Pruned` | remote code and config of the transformer (weights come from the quantized cache; the bf16 38GB is only used when building the cache) |
 | `Efficient-Large-Model/Sol-H3-VAE` | fast decoder (`code/` and weights) |
-| `lightx2v/Minimax-h3-Turbo` | distilled LoRAs (ref2va: 8step v1.1 default / 4step v1.0; t2va and fl2va: fl2v 4step v1.0) |
+| `lightx2v/Minimax-h3-Turbo` | distilled LoRAs (ref2va: 8step v1.0 default, 8step v1.1 and 4step v1.0 selectable; t2va and fl2va: fl2v 4step v1.0; fetched automatically at startup) |
 
 Models and weights are not redistributed by this repository. Run `huggingface-cli login` first if needed.
 
