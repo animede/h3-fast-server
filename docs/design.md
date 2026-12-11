@@ -743,3 +743,5 @@ story-studio の試し撮り(1024×768、ref2va、10 秒、vocal_lock)で出た�
 - 同じ seed は mp4 がバイト一致(決定的)。
 - 既定の `8step` を v1.0 のファイルに戻した(ユーザー判断、12-11)。v1.1 は `H3FAST_LORA_REF=8step-v1.1` で残す(12-09 の v1.1 採用は
   4step との比較で、v1.0 とは比べていなかった)。master(~/h3-fast-server)にも同じ変更を入れた。
+- 12-11 追試: v1.0 は時間が同じ(denoise fast 18〜23s / high 37〜49s)で、鮮鋭度(ラプラシアン分散)が全カットで高く(アニメ 2 倍、実写 +20〜40%)、
+  構図・同一性に退行なし。詳細は story-studio の docs/h3fast-repro-20261211.md の末尾。
