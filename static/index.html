@@ -194,7 +194,8 @@ fetch("/api/presets").then(r => r.json()).then(list => {
   for (const p of list) {
     const o = document.createElement("option"); o.value = p.id;
     const same = p.canvas === p.out;
-    o.textContent = `${p.aspect} ${p.long_edge}(${p.out}${same ? "" : "、生成 " + p.canvas}${p.max_seconds ? "、1 本 〜" + p.max_seconds + "s" : "、予算外"})`;
+    const more = p.max_seconds_prepared && p.max_seconds_prepared !== p.max_seconds ? `、構築後 〜${p.max_seconds_prepared}s` : "";
+    o.textContent = `${p.aspect} ${p.long_edge}(${p.out}${same ? "" : "、生成 " + p.canvas}${p.max_seconds ? "、1 本 〜" + p.max_seconds + "s" : "、予算外"}${more})`;
     o.disabled = !p.max_seconds; o.dataset.canvas = p.canvas; o.dataset.max = p.max_seconds || "";
     f.preset.appendChild(o);
   }

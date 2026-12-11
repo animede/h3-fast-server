@@ -41,6 +41,9 @@ class NativeBackend:
     def load(self) -> dict:
         return self.engine.load()
 
+    def known_shapes(self) -> frozenset:
+        return self.engine.known_shapes() if self.engine.loaded else frozenset()
+
     async def prepare(self, *, width: int, height: int, seconds: float) -> dict:
         return await asyncio.to_thread(self.engine.prepare, width, height, seconds)
 

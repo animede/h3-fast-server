@@ -73,6 +73,30 @@ H3_SOL_SHARE_WEIGHTS = os.environ.get("H3_SOL_SHARE_WEIGHTS", "0").strip() == "1
 # 分離経路 (`_decode_ref2va_deferred`) だけが対象で、インライン decode には効かない。
 # 値は "light" (既定 repo) か、HF repo id / ローカルディレクトリ。再現 (同一 latent でも RGB は
 # 標準 VAE と一致しない: LICENSE は minimax-h3-community = H3 本体と同じ地域制限あり)。
+def _limit_quack_autotune_clones() -> None:
+    """quack の自動調整(初めての形のときだけ走る)は、L2 を冷やすために GEMM の入力を最低 4 組複製する
+    (quack/bench/bench_utils.py `_pick_l2_rotate_count`、min_buffers=4。空きメモリの判定は下限 4 に負ける)。
+    Sol の大きい形では 1 組が数 GB(M×inter の bf16)なので、これが初回構築のピーク(定常 +50KB/トークン)の正体。
+    H3FAST_AUTOTUNE_CLONES(既定 1)に抑える。1 組でも L2(126MB)より十分大きいので冷えた条件の計測にはなる。"""
+    n = int(os.getenv("H3FAST_AUTOTUNE_CLONES", "1") or 0)
+    if n <= 0:
+        return
+    try:
+        import quack.autotuner as qa
+    except ImportError:
+        return
+    if getattr(qa, "_h3fast_clones", None) == n:
+        return
+    orig = qa._pick_l2_rotate_count
+
+    def pick(args, kwargs, *a, **k):
+        return min(n, orig(args, kwargs, *a, **k))
+
+    qa._pick_l2_rotate_count = pick
+    qa._h3fast_clones = n
+    logger.info("quack autotune: 入力の複製を %d 組に制限(H3FAST_AUTOTUNE_CLONES)", n)
+
+
 class _SolDecodeVAE:
     """`H3_DECODE_VAE=sol` 用: Sol-H3-VAE を標準 VAE の decode 窓口(`.config` / `.decode(x, return_dict=False)`)
     に見せる薄いアダプタ。`x` は deferred 経路が渡す非正規化潜在 (1,24,T,H,W)。内部で再正規化して
@@ -93,6 +117,7 @@ class _SolDecodeVAE:
         self._dec = SolH3VAEDecoder(f"{snap}/vae/config.json", f"{repo}/sol_h3_vae.safetensors",
                                     engine=H3_SOL_ENGINE, device=device, max_engines=H3_SOL_MAX_ENGINES)
         if H3_SOL_ENGINE == "fast":
+            _limit_quack_autotune_clones()
             # 形 (T,H,W) ごとの実行体。CUDA Graph は速度が変わらず(2026-12-06 実測)メモリを握るので既定 OFF。
             # 保持数を超えたら古いものから捨てる(再構築 0.2〜0.8s、初回のみ JIT 込み ~2.5s)。
             from sol_h3_vae.fast import NonCausalFast3
