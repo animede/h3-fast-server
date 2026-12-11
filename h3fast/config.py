@@ -238,6 +238,11 @@ QUALITY: dict[str, dict] = {
 }
 
 
+# ref2va の参照画像の短辺(/api/jobs の ref_short_edge)に渡せる範囲。大きいほど顔が参照に似るが、参照のトークンが増える
+# (check_shape の予算は参照のトークンを数えない)。実測したのは 768(既定)と 1024 だけ
+REF_SHORT_EDGE_MIN, REF_SHORT_EDGE_MAX = 256, 2048
+
+
 def preset_max_seconds(preset: Preset, profile: Profile, known_shapes: frozenset = frozenset()) -> float | None:
     """このプリセットで使える最長の級(秒)。予算に入る級が無ければ None(= このプロファイルでは使えない)。"""
     w, h = preset.gen

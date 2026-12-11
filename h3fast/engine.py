@@ -291,10 +291,11 @@ class FastEngine:
         references = [MiniMaxH3ImageReference.from_file(str(im)) for im in images]
         if audio is not None:
             references.append(MiniMaxH3AudioReference.from_file(str(audio)))
-        pipe.register_to_config(reference_image_short_edge=int(ref_short_edge or p.ref_short_edge))
         num_frames = C.seconds_to_num_frames(seconds, p)
         with self.gen_lock:
             timings["queue_wait_s"] = round(time.time() - t_start, 3)   # 前の本を待った時間(符号化の時間に混ぜない)
+            # パイプライン共有の設定なので、必ず gen_lock の中で入れる(外だと、待っている別のジョブの値で生成中の本が作られる)
+            pipe.register_to_config(reference_image_short_edge=int(ref_short_edge or p.ref_short_edge))
             self._before_denoise()
             timings["switch_s"] = round(self._use_variant("ref"), 3)
             t_enc = time.time()

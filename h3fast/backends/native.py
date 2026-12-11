@@ -56,14 +56,15 @@ class NativeBackend:
 
     async def generate_ref2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int, seed: int,
                               ref_ids: list[str], audio_id: str | None, first_frame_id: str | None, last_frame_id: str | None,
-                              video_vf: str | None, vocal_lock: bool = False, crf: int | None = None) -> dict:
+                              video_vf: str | None, vocal_lock: bool = False, crf: int | None = None,
+                              ref_short_edge: int | None = None) -> dict:
         out = self.assets / f"out-{uuid.uuid4().hex}.mp4"
         first = Image.open(self._paths[first_frame_id]) if first_frame_id else None
         last = Image.open(self._paths[last_frame_id]) if last_frame_id else None
         res = await asyncio.to_thread(
             self.engine.generate_ref2va, prompt=prompt, image=[self._paths[r] for r in ref_ids], audio=self._paths[audio_id] if audio_id else None, width=width, height=height,
             seconds=seconds, seed=seed, out=out, first_frame=first, last_frame=last, steps=steps, video_vf=video_vf, crf=crf,
-            vocal_lock=vocal_lock)
+            vocal_lock=vocal_lock, ref_short_edge=ref_short_edge)
         return {"video_url": str(out), "timings": _timings(res)}
 
     async def generate_fl2va(self, *, prompt: str, width: int, height: int, seconds: float, steps: int | None, seed: int,

@@ -107,7 +107,7 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
                      pins: str = Form(""), nr: bool = Form(False), shot: str = Form(""), vocal_lock: bool = Form(False),
                      clip_seconds: float = Form(workflow.DEFAULT_CLIP_SECONDS), ref_crop: bool = Form(False),
                      last_image: UploadFile | None = File(None), keyframe_fit: str = Form("pad"), prompts: list[str] = Form([]),
-                     quality: str = Form("fast")):
+                     quality: str = Form("fast"), ref_short_edge: int | None = Form(None)):
     """mode=t2va: prompt + seconds → 映像 + 音声(H3 が音声も作る)。mode=fl2va: 最初のコマ(image)と最後のコマ(last_image、どちらか一方でも可)
     + prompt + seconds → 映像 + 音声(端点は keyframe_fit = pad / cover / stretch でキャンバスの形に合わせる。既定 pad = 収めて余白をぼかし)。mode=ref2va: 参照画像(1 枚か複数枚、順に <Picture N>)+ 音声(または文章 → TTS、どちらも無ければ画像だけ。長さは seconds)+ prompt → 動画。
     prompt は H3 公式の形式(t2va は 3 項目、ref2va は 6 セクション)ならそのまま、平文なら公式の形に包む([Shot 1] の本文になる。
@@ -118,6 +118,7 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
     ref2va の音声は clip_seconds(既定 7.25、上限 14.37。長い 1 本は中ほどで構図が崩れやすい)ごとに分けて作る。
     t2va / fl2va は 14.37 秒を超えると clip_seconds 以内の本に等分し、前の本の最後のコマを次の最初のコマにして fl2va で続ける(数珠つなぎ、合計 120 秒まで)。
     quality = fast(既定: ref2va 評価 2 回 / t2va・fl2va 4 回、CRF 23)/ high(評価 4 / 6 回、CRF 16。steps を渡せばそちらが優先)。
+    ref_short_edge は ref2va の参照画像の短辺(省略 = 既定 768。1024 にすると顔が参照に似る)。
     prompts(複数回指定)を渡すと本ごとの文になる: 本数 = 文の数、seconds を等分(各本 2.3〜14.37 秒)。prompt は無視。形との予算は engine が検査する(1280 は 7.25 まで等)。"""
     w, h, scale_vf = resolve_canvas(preset, canvas)
     vf = compose_vf("hqdn3d=0:0:4:4" if nr else None, scale_vf)
@@ -185,6 +186,8 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
         raise HTTPException(400, f"shot は {list(workflow.SHOT)} から")
     if pins not in workflow.PINS:
         raise HTTPException(400, f"pins は {list(workflow.PINS)} から")
+    if ref_short_edge is not None and not (C.REF_SHORT_EDGE_MIN <= ref_short_edge <= C.REF_SHORT_EDGE_MAX):
+        raise HTTPException(400, f"ref_short_edge は {C.REF_SHORT_EDGE_MIN}〜{C.REF_SHORT_EDGE_MAX} で")
     work.mkdir(parents=True)
     (work / "prompt.txt").write_text(workflow.build_prompt(prompt, shot, with_audio=audio is not None or bool(text.strip()), n_refs=len(image)),
                                      encoding="utf-8")
@@ -203,7 +206,8 @@ async def create_job(mode: str = Form("t2va"), prompt: str = Form(""), seconds: 
     jobs[job_id] = job
     asyncio.create_task(workflow.run_job(job, backend, work, image=img, audio=aud, width=w, height=h, steps=steps or 3, seed=seed,
                                          pins=pins, vf=vf, prompt=prompt, shot=shot, vocal_lock=vocal_lock,
-                                         clip_seconds=clip_seconds, ref_crop=ref_crop, seconds=seconds, crf=crf))
+                                         clip_seconds=clip_seconds, ref_crop=ref_crop, seconds=seconds, crf=crf,
+                                         ref_short_edge=ref_short_edge))
     return job.to_dict()
 
 

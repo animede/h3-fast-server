@@ -348,13 +348,14 @@ async def run_fl2va_job(job: JobState, backend, work: Path, *, prompt: str | lis
 async def run_job(job: JobState, backend, work: Path, *, image: Path | list[Path], audio: Path | None, width: int, height: int,
                   steps: int, seed: int, pins: str = "", vf: str | None = None, prompt: str = "", shot: str = "",
                   vocal_lock: bool = False, clip_seconds: float = DEFAULT_CLIP_SECONDS, ref_crop: bool = False,
-                  seconds: float | None = None, crf: int | None = None) -> None:
+                  seconds: float | None = None, crf: int | None = None, ref_short_edge: int | None = None) -> None:
     """1 本の仕事: 参照(と端点)を用意 → 音声を分割 → チャンクを順に生成(前の本のデコードと重なるのはバックエンド任せ)→ 結合。
     audio=None は参照が画像だけ(公式の ref2va と同じく音も H3 が作る)。長さは seconds を clip_seconds 以内の本に等分する。
     image は 1 枚か複数枚(順に <Picture 1>, <Picture 2>, …。端点固定 pins の画像は 1 枚目)。
     pins: "" = 固定なし(既定、公式の ref2va と同じ)/ "ends" = 最初の本の先頭と最後の本の末尾を参照画像で固定 /
     "all" = 全チャンクの先頭・末尾を固定(r-n-v 由来。被写体を参照の姿勢へ戻すので、動きのある内容には向かない)。
-    ref_crop: 参照をキャンバスの縦横比に中央で切ってから渡す(r-n-v 由来。既定 off = 公式・movie-server と同じく切らずに渡す)。"""
+    ref_crop: 参照をキャンバスの縦横比に中央で切ってから渡す(r-n-v 由来。既定 off = 公式・movie-server と同じく切らずに渡す)。
+    ref_short_edge: 参照画像の短辺(None = プロファイルの既定 768。大きいほど顔が参照に似る)。"""
     try:
         images = list(image) if isinstance(image, (list, tuple)) else [image]
         refs = []
@@ -388,7 +389,8 @@ async def run_job(job: JobState, backend, work: Path, *, image: Path | list[Path
                 tail = end_id if (pins == "all" or (pins == "ends" and i == last)) else None
                 res = await backend.generate_ref2va(prompt=full_prompt, width=width, height=height, seconds=sec, steps=steps,
                                                     seed=seed + i, ref_ids=ref_ids, audio_id=aud_id,
-                                                    first_frame_id=first, last_frame_id=tail, video_vf=vf, vocal_lock=vocal_lock, crf=crf)
+                                                    first_frame_id=first, last_frame_id=tail, video_vf=vf, vocal_lock=vocal_lock, crf=crf,
+                                                    ref_short_edge=ref_short_edge)
                 out = work / f"chunk-{i:03}.mp4"
                 await backend.download(res["video_url"], out)
                 c.video, c.timings, c.status = out.name, res.get("timings", {}), "done"
